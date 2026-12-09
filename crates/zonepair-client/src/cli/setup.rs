@@ -166,6 +166,7 @@ pub(crate) async fn setup_cli(args: &[String]) -> Result<()> {
                 std::path::Path::new(&mirror_dir),
                 crate::sync::persist::journal::Intent::Reconcile {
                     enqueued_at: crate::sync::persist::state::now_rfc3339(),
+                    confirm_mass_delete: false,
                 },
             ) {
                 Ok(_) => println!("mirror bootstrap: reconcile intent enqueued"),

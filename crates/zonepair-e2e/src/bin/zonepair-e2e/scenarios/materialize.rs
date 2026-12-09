@@ -95,8 +95,9 @@ pub(crate) async fn t810_prune_drop_revives(server: &Server) {
         mirror_file(&home, sid).is_none(),
         "evict --drop must delete the mirror file"
     );
-    assert!(
+    assert_eq!(
         api::store_exists(&server.base, None, sid).await.unwrap(),
+        api::StoreProbe::Present,
         "evict is A-local — B keeps its copy"
     );
     // No resurrection on its own: nothing queues a pull for the sid, and

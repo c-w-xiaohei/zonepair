@@ -138,12 +138,17 @@ fn http_b_probe(base: Option<&Base>, token: Option<String>) -> Arc<dyn Fn(&str) 
         };
         let token = token.clone();
         let sid = sid.to_string();
+        // `store_exists`'s positive criterion already classifies the
+        // answer three ways — this mapping is verbatim: a Present/
+        // Absent verdict passes through untouched, and every failure
+        // (transport, off-shape body, missing endpoint) collapses into
+        // Unknown. Never guessed.
         match tokio::task::block_in_place(|| {
             handle.block_on(api::store_exists(&base, token.as_deref(), &sid))
         }) {
-            Ok(true) => BProbe::Present,
-            Ok(false) => BProbe::Absent,
-            Err(_) => BProbe::Unknown,
+            Ok(api::StoreProbe::Present) => BProbe::Present,
+            Ok(api::StoreProbe::Absent) => BProbe::Absent,
+            Ok(api::StoreProbe::Unknown) | Err(_) => BProbe::Unknown,
         }
     })
 }
@@ -326,7 +331,12 @@ pub async fn run_loop(booted: &Booted, cfg: &DaemonConfig) -> Result<ExitReason>
         // `registered`/pull sids are the B-probe's inputs.
         if now >= next_sweep {
             next_sweep = now + cfg.sweep_interval;
-            pool.enqueue(Work::Reconcile { names: vec![] });
+            // Periodic sweeps are NEVER armed — the mass-absent guard
+            // bypass belongs to explicit `sync --confirm-delete` alone.
+            pool.enqueue(Work::Reconcile {
+                names: vec![],
+                armed: false,
+            });
         }
 
             // External liveness: the lock mtime bumps every round —

@@ -51,7 +51,7 @@ async fn mirror_sync_suite(server: &Server) {
     eprintln!("  t709 ok");
     t710_first_pull_overwrite(server).await;
     eprintln!("  t710 ok");
-    t711_remote_delete_suspends(server).await;
+    t711_remote_delete_purges(server).await;
     eprintln!("  t711 ok");
     t712_tombstone_suppresses(server).await;
     eprintln!("  t712 ok");

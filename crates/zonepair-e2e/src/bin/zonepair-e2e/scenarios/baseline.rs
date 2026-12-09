@@ -21,7 +21,10 @@ pub(crate) async fn basic_turn(base: &client::Base) {
 
     // The turn must land in B's store (claude-mock persists under
     // CLAUDE_CONFIG_DIR, which the server pins to the store).
-    assert!(api::store_exists(base, None, "sess-basic").await.unwrap());
+    assert_eq!(
+        api::store_exists(base, None, "sess-basic").await.unwrap(),
+        api::StoreProbe::Present
+    );
     let messages = api::store_messages(base, None, "sess-basic").await.unwrap();
     assert_eq!(messages.len(), 2, "user + assistant lines");
 }
@@ -118,8 +121,14 @@ pub(crate) async fn sess_rides_http(base: &client::Base, server: &Server) {
     assert!(sessions.contains(&"session_aaa".to_string()));
     assert!(sessions.contains(&"session_bbb".to_string()));
 
-    assert!(api::store_exists(base, None, "session_aaa").await.unwrap());
-    assert!(!api::store_exists(base, None, "no-such-session").await.unwrap());
+    assert_eq!(
+        api::store_exists(base, None, "session_aaa").await.unwrap(),
+        api::StoreProbe::Present
+    );
+    assert_eq!(
+        api::store_exists(base, None, "no-such-session").await.unwrap(),
+        api::StoreProbe::Absent
+    );
 
     let messages = api::store_messages(base, None, "session_aaa").await.unwrap();
     assert_eq!(messages.len(), 5);
@@ -145,9 +154,15 @@ pub(crate) async fn sess_rides_http(base: &client::Base, server: &Server) {
         );
     }
 
-    assert!(api::store_exists(base, None, &forked).await.unwrap());
+    assert_eq!(
+        api::store_exists(base, None, &forked).await.unwrap(),
+        api::StoreProbe::Present
+    );
     assert!(api::store_delete(base, None, &forked).await.unwrap());
-    assert!(!api::store_exists(base, None, &forked).await.unwrap());
+    assert_eq!(
+        api::store_exists(base, None, &forked).await.unwrap(),
+        api::StoreProbe::Absent
+    );
 }
 
 pub(crate) async fn three_clients_one_server(base: &client::Base) {
@@ -165,7 +180,10 @@ pub(crate) async fn three_clients_one_server(base: &client::Base) {
         h.await.unwrap();
     }
     for i in 0..3 {
-        assert!(api::store_exists(base, None, &format!("sess-par-{i}")).await.unwrap());
+        assert_eq!(
+            api::store_exists(base, None, &format!("sess-par-{i}")).await.unwrap(),
+            api::StoreProbe::Present
+        );
     }
 }
 

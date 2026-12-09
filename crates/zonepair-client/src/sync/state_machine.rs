@@ -147,8 +147,18 @@ pub enum Action {
     /// pre-reap shape; a fresh register intent lands `registered` and the
     /// first-pull rows take over). Execution is the executor's batch arm —
     /// reap has no execution surface (nothing touches files or B), so one
-    /// commit may carry the whole pass's deletions.
+    /// commit may carry the whole pass's deletions. Row 20 (registered ∧
+    /// B 404 ∧ no file) shares both the verdict and the batch arm.
     Reap,
+    /// B confirmed the session is gone — delete the local mirror file
+    /// (when present) AND the whole record: B is the source of truth, so
+    /// "B has nothing" leaves A nothing to keep. Unlike `Reap` (pure
+    /// record deletion, no execution surface) Purge may touch a file,
+    /// so its execution is the executor's file-first per-record arm
+    /// (remove → dir fsync → record commit) for file-present victims;
+    /// file-absent victims share the Reap batch commit. Rows 11/18 emit
+    /// it (`pull` records only — the cursor proves B once held bytes).
+    Purge,
 }
 
 /// Why a row suspended — reported to workers and `ensure_published`.
@@ -267,6 +277,36 @@ pub(crate) fn zombie_shape(r: &SessionRecord) -> bool {
         && r.last_unchanged_at.is_none()
 }
 
+/// Row 20's reapable shape: `registered` present and NOTHING else that
+/// would make the record evidence-bearing — no `pull`, no `task`, no
+/// `publishedAt`, no `deleted`, no `materialized`, no `lastUnchangedAt`.
+/// `pullPending` may or may not ride along: a registered pending is the
+/// legitimate pre-state either way, and under B-confirmed absence the
+/// expectation is void regardless. Used by `reconcile`'s batch commit
+/// in-lock re-validation (the row-20 counterpart of `zombie_shape`).
+pub(crate) fn registered_reap_shape(r: &SessionRecord) -> bool {
+    r.registered.is_some()
+        && r.pull.is_none()
+        && r.task.is_none()
+        && r.published_at.is_none()
+        && r.deleted.is_none()
+        && r.materialized.is_none()
+        && r.last_unchanged_at.is_none()
+}
+
+/// The Purge victim's shape, re-validated inside the record-deletion
+/// commit lock: `pull` present (proof B once held bytes), `deleted`
+/// absent, `task` absent. A mid-pass tombstone (a `sess delete` landing
+/// through the journal drain — unconstrained by the reconcile barrier)
+/// or a freshly minted task row is user intent that outranks the death
+/// verdict: the victim is spared and re-classifies next round. A fresh
+/// `pullPending` does NOT exempt — under B-absence that intent's object
+/// no longer exists, and traffic re-lands it through the resurrection
+/// channel by design.
+pub(crate) fn death_shape(r: &SessionRecord) -> bool {
+    r.pull.is_some() && r.deleted.is_none() && r.task.is_none()
+}
+
 static EMPTY_RECORD: SessionRecord = SessionRecord {
     pull: None,
     pull_pending: None,
@@ -324,11 +364,13 @@ static ROWS: &[Row] = &[
         test: |c| c.has_task() && !c.file.exists,
         act: |_| Action::TerminateWithTombstone,
     },
-    // 5 — published phase. The RFC calls this a pre-cleanup window with
-    // reconcile removing the task row "next"; under first-match ordering
-    // no row ever does, so the row is a persistent terminal — harmless:
-    // `publishedAt`/`pull` are authoritative and wait predicates treat a
-    // `published` task as terminal evidence.
+    // 5 — published phase. The RFC text declares this a pre-cleanup
+    // window with reconcile removing the task row afterward — and that
+    // removal is now a REAL implementation obligation the reconcile
+    // executor's Steady arm carries out (`task{published} ∧ pull present`
+    // → single-commit task-row deletion). Without it this row is a
+    // first-match terminal that permanently shadows rows 11/18 for every
+    // genuinely published session — the death verdicts would be dead.
     Row {
         n: 5,
         needs_b: false,
@@ -376,25 +418,41 @@ static ROWS: &[Row] = &[
         },
         act: |_| Action::Suspend(SuspendReason::FieldCorruption),
     },
-    // 10 — publishedAt ∧ no file ∧ {full,absent}: deleted after publish →
-    // tombstone {publishedAtDelete:true, fileId:null}.
+    // 10 — publishedAt ∧ no file ∧ {full,absent} ∧ B ≠ 404: deleted
+    // after publish → tombstone {publishedAtDelete:true, fileId:null}.
+    // The `b != Absent` exclusion narrows the row's domain to ORGANIC
+    // post-publish deletion (B still holds, or cannot answer): the
+    // tombstone's two functions (publishedAtDelete handover for B-side
+    // reclamation, fileId:null suppression) both presuppose B still
+    // holds the artifact. Under B-Absent file-absence is no longer
+    // intent evidence at all — Purge's file-first execution itself
+    // manufactures exactly this shape mid-sequence — so the shape must
+    // slide to row 18's death verdict instead of minting an intentless
+    // permanent seal. `needs_b` stays false: B-Unknown still tombstones
+    // (suppression latency for organic deletes survives a B outage).
     Row {
         n: 10,
         needs_b: false,
         test: |c| {
-            c.r().published_at.is_some() && !c.file.exists && c.full()
+            c.r().published_at.is_some()
+                && !c.file.exists
+                && c.full()
+                && c.b != BProbe::Absent
         },
         act: |_| Action::Tombstone,
     },
-    // 11 — publishedAt ∧ file ∧ B 404: published artifact lost on B —
-    // suspend, never silently republish.
+    // 11 — publishedAt ∧ file ∧ B 404: B confirmed the published artifact
+    // is gone — Purge (record + file deletion). publishedAt's whole
+    // meaning was reclamation-contract evidence; with the artifact gone
+    // on B there is nothing left to reclaim and no human ever comes to
+    // answer a suspension.
     Row {
         n: 11,
         needs_b: true,
         test: |c| {
             c.r().published_at.is_some() && c.file.exists && c.b == BProbe::Absent
         },
-        act: |_| Action::Suspend(SuspendReason::ManualDecision),
+        act: |_| Action::Purge,
     },
     // 12 — pull ∧ stub ∧ file-is-shell: pruned B-owned — normal; no length
     // check, no auto re-pull.
@@ -456,23 +514,29 @@ static ROWS: &[Row] = &[
         },
         act: |_| Action::Steady,
     },
-    // 17 — pull ∧ no file ∧ {full,absent}, no publishedAt: B-side delete
-    // or local loss — suspend for a human; don't rebuild another's delete.
+    // 17 — pull ∧ no file ∧ {full,absent} ∧ B ≠ 404, no publishedAt:
+    // local loss while B still holds (or cannot answer) — suspend for a
+    // human; don't rebuild another's delete. The `b != Absent` exclusion
+    // is the crash-window pivot: Purge's file-first execution leaves
+    // exactly this shape mid-sequence, and with B confirming death the
+    // shape must slide to row 18 and converge instead of suspending the
+    // victim forever.
     Row {
         n: 17,
         needs_b: false,
-        test: |c| c.has_pull() && !c.file.exists && c.full(),
+        test: |c| c.has_pull() && !c.file.exists && c.full() && c.b != BProbe::Absent,
         act: |_| Action::Suspend(SuspendReason::ManualDecision),
     },
-    // 18 — pull ∧ B 404: B lost it — suspend (mark + log, no auto
-    // re-upload, no local delete). Reachable only when rows 13/17 did not
-    // already suspend a file-absent record; the exemption (§6) explicitly
-    // keeps this B-independent verdict reachable for materialized states.
+    // 18 — pull ∧ B 404: B confirmed death — Purge (record deletion;
+    // file first when present). Every `pull` shape reaches here once the
+    // B-absent exclusions in rows 7/8/12/13/14/16/17/10 let it through;
+    // the exemption (§6) explicitly keeps this B-dependent verdict
+    // reachable for materialized states.
     Row {
         n: 18,
         needs_b: true,
         test: |c| c.has_pull() && c.b == BProbe::Absent,
-        act: |_| Action::Suspend(SuspendReason::BLostRecovery),
+        act: |_| Action::Purge,
     },
     // 19 — registered ∧ no pull ∧ file: first-pull crash window — B has
     // data ⇒ reset-pull (overwrite local); B 404 ⇒ orphan suspend.
@@ -492,8 +556,14 @@ static ROWS: &[Row] = &[
             }
         },
     },
-    // 20 — registered ∧ no pull ∧ B 404 ∧ no file: registered, not yet
-    // produced — the normal pre-state, wait for B.
+    // 20 — registered ∧ no pull ∧ B 404 ∧ no file: the registered
+    // expectation is void — Reap. `registered` is A's unilateral
+    // expectation, never a fact B signed (B is a stateless file scan;
+    // there is no "registration" event on B — there are only files).
+    // With no cursor and no bytes there is no crash window to protect,
+    // and the resurrection channel is exact: live sessions re-emit
+    // traffic, a fresh register/pull intent rebuilds the shape from
+    // scratch. NOT reaping costs a perpetual probe + wire-spin tax.
     Row {
         n: 20,
         needs_b: true,
@@ -501,9 +571,11 @@ static ROWS: &[Row] = &[
             c.r().registered.is_some()
                 && !c.has_pull()
                 && !c.file.exists
+                && c.r().materialized.is_none()
+                && c.r().last_unchanged_at.is_none()
                 && c.b == BProbe::Absent
         },
-        act: |_| Action::Hold,
+        act: |_| Action::Reap,
     },
     // 21 — registered ∧ no pull ∧ B has data ∧ no file: first pull builds
     // `pull` (`projects/lab/` convention).
@@ -541,9 +613,11 @@ static ROWS: &[Row] = &[
     // can never reach 23 (`rec` is present) or 24 (`pullPending` is a
     // field), and rows 1–22 all demand a field or file the zombie lacks,
     // so this is the first row the shape can hit. The `registered`
-    // absence inside the predicate is the hard boundary: a registered
-    // pending is RFC-0003 §6.3's legitimate pre-state (404 must not
-    // consume `pullPending`) and is NEVER reapable. needs_b: `BProbe::Unknown`
+    // absence inside the predicate is row 27's residual hard boundary:
+    // a registered pending never reaps AS A ZOMBIE — it classifies on
+    // row 20 instead, which reaps it under its own predicate (the
+    // registered expectation void under B-confirmed absence).
+    // needs_b: `BProbe::Unknown`
     // skips the round rather than reaping on a guess — reap is the one
     // verdict whose execution erases the record itself.
     Row {
@@ -960,7 +1034,7 @@ mod tests {
     }
 
     #[test]
-    fn t461_row11_published_b_lost_suspends() {
+    fn t461_row11_published_b_lost_purges() {
         // The row-11 shape is `pull ∧ publishedAt ∧ file ∧ B404`: without
         // `pull` the record is field-corrupt and row 9 wins first.
         let mut r = rec();
@@ -968,10 +1042,7 @@ mod tests {
         assert_eq!(classify(Some(&r), &file(b"a\n"), BProbe::Absent).row, 9);
         with_pull(&mut r);
         let v = classify(Some(&r), &file(b"a\n"), BProbe::Absent);
-        assert_eq!(
-            (v.row, v.action),
-            (11, Action::Suspend(SuspendReason::ManualDecision))
-        );
+        assert_eq!((v.row, v.action), (11, Action::Purge));
     }
 
     #[test]
@@ -994,21 +1065,16 @@ mod tests {
     }
 
     #[test]
-    fn t468_row18_pull_b404_suspends() {
+    fn t468_row18_pull_b404_purges() {
         let mut r = rec();
         with_pull(&mut r);
-        // pull ∧ file ∧ B404 → row 18's explicit suspend.
+        // pull ∧ file ∧ B404 → row 18's Purge (B confirmed death).
         let v = classify(Some(&r), &file(b"a\n"), BProbe::Absent);
-        assert_eq!(
-            (v.row, v.action),
-            (18, Action::Suspend(SuspendReason::BLostRecovery))
-        );
-        // pull ∧ no file ∧ B404 suspends identically — via row 17 (file
-        // absence is checked first, but the outcome is the same
-        // "B-side loss — suspend for a human").
+        assert_eq!((v.row, v.action), (18, Action::Purge));
+        // pull ∧ no file ∧ B404 → row 17's exclusion lets it through to
+        // row 18 — the crash-window self-healing pivot: same Purge.
         let v = classify(Some(&r), &FileProbe::absent(), BProbe::Absent);
-        assert_eq!(v.row, 17);
-        assert!(matches!(v.action, Action::Suspend(_)));
+        assert_eq!((v.row, v.action), (18, Action::Purge));
     }
 
     #[test]
@@ -1040,14 +1106,14 @@ mod tests {
     }
 
     #[test]
-    fn t470_row20_registered_no_file_b404_waits() {
+    fn t470_row20_registered_no_file_b404_reaps() {
         let mut r = rec();
         r.registered = Some(super::super::persist::state::Registered {
             kind: "b-owned".into(),
             at: "t".into(),
         });
         let v = classify(Some(&r), &FileProbe::absent(), BProbe::Absent);
-        assert_eq!((v.row, v.action), (20, Action::Hold));
+        assert_eq!((v.row, v.action), (20, Action::Reap));
     }
 
     #[test]
@@ -1143,19 +1209,20 @@ mod tests {
     #[test]
     fn t497_row27_miss_matrix() {
         let no_b = FileProbe::absent();
-        // (1) `registered` present — the hard boundary: a registered
-        // pending is RFC-0003 §6.3's legitimate pre-state and NEVER
-        // reaps. With B 404 it lands on row 20 (registered, not yet
-        // produced).
+        // (1) `registered` present — the zombie hard boundary holds for
+        // ROW 27 (zombie_shape demands `registered` absent): the shape
+        // lands on row 20 instead — which now reaps it in its own right
+        // (the registered expectation is void under B-confirmed absence).
         let mut r = zombie();
         r.registered = Some(super::super::persist::state::Registered {
             kind: "b-owned".into(),
             at: "t".into(),
         });
+        let v = classify(Some(&r), &no_b, BProbe::Absent);
         assert_eq!(
-            classify(Some(&r), &no_b, BProbe::Absent).row,
-            20,
-            "registered + pullPending is the legitimate pre-state, never reap"
+            (v.row, v.action),
+            (20, Action::Reap),
+            "registered + pullPending leaves row 27 — for row 20's reap"
         );
         // (2) `pull` present — a real pull channel exists (row 13/17
         // depending on materialization, never row 27).
@@ -1208,6 +1275,200 @@ mod tests {
         // zombie falls through to the conservative wait-a-round verdict
         // rather than being reaped on a guess.
         let v = classify(Some(&zombie()), &no_b, BProbe::Unknown);
+        assert_eq!((v.row, v.action), (u8::MAX, Action::Hold));
+    }
+
+    // -- death-verdict rows 10/11/17/18/20: B three-state hit/miss matrix --
+
+    fn registered_only() -> SessionRecord {
+        SessionRecord {
+            registered: Some(super::super::persist::state::Registered {
+                kind: "b-owned".into(),
+                at: "t".into(),
+            }),
+            ..rec()
+        }
+    }
+
+    fn published_pull() -> SessionRecord {
+        let mut r = rec();
+        with_pull(&mut r);
+        r.published_at = Some("t".into());
+        r
+    }
+
+    // Row 10 across the B three-state: organic deletion (Present/Unknown)
+    // still tombstones bit-for-bit; B-Absent slides the shape to row 18's
+    // Purge — file-absence stops being intent evidence the moment death
+    // execution itself can manufacture it. Pruned forms (stub/unloaded)
+    // never hit row 10 under any B.
+    #[test]
+    fn row10_b_three_state_matrix() {
+        let absent_file = FileProbe::absent();
+        // hit: Present → tombstone (zero regression).
+        let v = classify(Some(&published_pull()), &absent_file, BProbe::Present);
+        assert_eq!((v.row, v.action), (10, Action::Tombstone));
+        // hit: Unknown → tombstone — suppression latency survives outage.
+        let v = classify(Some(&published_pull()), &absent_file, BProbe::Unknown);
+        assert_eq!((v.row, v.action), (10, Action::Tombstone));
+        // miss: Absent → slides to row 18 Purge, NEVER a tombstone.
+        let v = classify(Some(&published_pull()), &absent_file, BProbe::Absent);
+        assert_eq!((v.row, v.action), (18, Action::Purge));
+        // miss: stub/unloaded forms are excluded from row 10 regardless
+        // of B — row 7 (Present) / row 13 (Unknown) / row 18 (Absent).
+        for mat in [Materialized::Unloaded, Materialized::Stub] {
+            let mut r = published_pull();
+            r.materialized = Some(mat);
+            assert_eq!(
+                classify(Some(&r), &absent_file, BProbe::Present).row,
+                7,
+                "stub/unloaded + publishedAt is the prune fork, never row 10"
+            );
+            assert_eq!(
+                classify(Some(&r), &absent_file, BProbe::Unknown).row,
+                7,
+                "B-Unknown pruned: row 7 (pull ∧ publishedAt ∧ pruned, B≠Absent) leads row 13"
+            );
+            let v = classify(Some(&r), &absent_file, BProbe::Absent);
+            assert_eq!((v.row, v.action), (18, Action::Purge));
+        }
+    }
+
+    // Row 11 across the B three-state: file-present published sessions
+    // purge only on a positive Absent; Present is steady (row 8),
+    // Unknown skips the row (needs_b) and still steadies — death
+    // verdicts never fire on a guess.
+    #[test]
+    fn row11_b_three_state_matrix() {
+        let f = file(b"a\n");
+        let v = classify(Some(&published_pull()), &f, BProbe::Absent);
+        assert_eq!((v.row, v.action), (11, Action::Purge));
+        for b in [BProbe::Present, BProbe::Unknown] {
+            let v = classify(Some(&published_pull()), &f, b);
+            assert_eq!(
+                (v.row, v.action),
+                (8, Action::Steady),
+                "b={b:?}: published ∧ file is steady — row 11 only fires on Absent"
+            );
+        }
+    }
+
+    // Row 17 across the B three-state: Present/Unknown suspend exactly as
+    // before (zero regression); Absent slides the file-gone pull shape to
+    // row 18's Purge — the crash-window pivot.
+    #[test]
+    fn row17_b_three_state_matrix() {
+        let mut r = rec();
+        with_pull(&mut r);
+        let no_file = FileProbe::absent();
+        for b in [BProbe::Present, BProbe::Unknown] {
+            let v = classify(Some(&r), &no_file, b);
+            assert_eq!(
+                (v.row, v.action),
+                (17, Action::Suspend(SuspendReason::ManualDecision)),
+                "b={b:?}: local loss while B holds/unreachable still suspends"
+            );
+        }
+        let v = classify(Some(&r), &no_file, BProbe::Absent);
+        assert_eq!((v.row, v.action), (18, Action::Purge));
+    }
+
+    // Row 18 across materialized forms under B-Absent: every `pull`
+    // shape — full/stub/unloaded, file present or absent, publishedAt or
+    // not — converges on Purge once the exclusion clauses let it
+    // through. Present/Unknown never hit the row (needs_b).
+    #[test]
+    fn row18_purge_covers_every_pull_shape() {
+        let real = file(b"{\"x\":1}\n");
+        let shell = file(b"{\"type\":\"zonepair-stub\",\"stubVersion\":1}\n");
+        let no_file = FileProbe::absent();
+        let mut full = rec();
+        with_pull(&mut full);
+        let mut stub = full.clone();
+        stub.materialized = Some(Materialized::Stub);
+        let mut unloaded = full.clone();
+        unloaded.materialized = Some(Materialized::Unloaded);
+        // full × file / no file; stub × shell-file / no file; unloaded ×
+        // file / no file — all Purge at row 18 (row 11 for publishedAt is
+        // covered in row11's matrix; unpublished shapes here).
+        for (r, f) in [
+            (&full, &real),
+            (&full, &no_file),
+            (&stub, &shell),
+            (&stub, &no_file),
+            (&unloaded, &real),
+            (&unloaded, &no_file),
+        ] {
+            let v = classify(Some(r), f, BProbe::Absent);
+            assert_eq!(
+                (v.row, v.action),
+                (18, Action::Purge),
+                "every pull shape purges at row 18 under B-Absent"
+            );
+        }
+        // needs_b: Unknown never fires the row — the file-present full
+        // shape steadies (row 16), file-absent suspends (row 17).
+        assert_eq!(classify(Some(&full), &real, BProbe::Unknown).row, 16);
+        assert_eq!(classify(Some(&full), &no_file, BProbe::Unknown).row, 17);
+        assert_eq!(classify(Some(&full), &real, BProbe::Present).row, 16);
+    }
+
+    // Row 20 hit/miss matrix: registered ∧ no pull ∧ no file ∧ Absent
+    // reaps — pullPending riding along changes nothing (the expectation
+    // is void either way). Every flipped conjunct escapes the row.
+    #[test]
+    fn row20_reap_hit_miss_matrix() {
+        let no_file = FileProbe::absent();
+        // hit: bare registered.
+        let v = classify(Some(&registered_only()), &no_file, BProbe::Absent);
+        assert_eq!((v.row, v.action), (20, Action::Reap));
+        // hit: registered + pullPending — row 27's hard boundary deflects
+        // the zombie reap, but row 20 reaps the shape in its own right.
+        let mut r = registered_only();
+        r.pull_pending = zombie().pull_pending;
+        let v = classify(Some(&r), &no_file, BProbe::Absent);
+        assert_eq!((v.row, v.action), (20, Action::Reap));
+        // miss: `registered` absent — not a row-20 shape at all.
+        assert_ne!(
+            classify(Some(&zombie()), &no_file, BProbe::Absent).row,
+            20
+        );
+        // miss: pull present — row 18 owns it (Purge).
+        let mut r = registered_only();
+        with_pull(&mut r);
+        assert_eq!(
+            classify(Some(&r), &no_file, BProbe::Absent).row,
+            18,
+            "pull evidence promotes the shape to Purge, never row 20"
+        );
+        // miss: file present — row 19 owns the crash window (real bytes).
+        let v = classify(Some(&registered_only()), &file(b"a\n"), BProbe::Absent);
+        assert_eq!(v.row, 19);
+        // miss: task present — rows 1–5 shadow everything.
+        let mut r = registered_only();
+        r.task = task(Phase::Writing).task;
+        assert_ne!(classify(Some(&r), &no_file, BProbe::Absent).row, 20);
+        // miss: materialized present — corruption evidence; not a pure
+        // expectation (row 25 suspends it off-pull).
+        let mut r = registered_only();
+        r.materialized = Some(Materialized::Unloaded);
+        assert_eq!(
+            classify(Some(&r), &no_file, BProbe::Absent).row,
+            25,
+            "materialized off-pull is corruption evidence, not reapable"
+        );
+        // miss: lastUnchangedAt present — the session once pulled bytes;
+        // not the pure-expectation shape. (Falls through the table.)
+        let mut r = registered_only();
+        r.last_unchanged_at = Some("t".into());
+        assert_ne!(classify(Some(&r), &no_file, BProbe::Absent).row, 20);
+        // miss: B Present — row 21 first-pull.
+        assert_eq!(
+            classify(Some(&registered_only()), &no_file, BProbe::Present).row,
+            21
+        );
+        // miss: B Unknown — needs_b skips; conservative wait-a-round.
+        let v = classify(Some(&registered_only()), &no_file, BProbe::Unknown);
         assert_eq!((v.row, v.action), (u8::MAX, Action::Hold));
     }
 

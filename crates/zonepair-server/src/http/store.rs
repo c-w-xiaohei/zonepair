@@ -18,9 +18,14 @@ pub(crate) async fn store_exists(
     if state.store.exists(&id).await {
         Json(json!({"exists": true})).into_response()
     } else {
+        // The `code: "missing"` signature is the positive absence evidence
+        // the A-side probe keys on (RFC-0001 §8, the same rule `changes`
+        // already carries): a 404 without it — an error page, a wrong
+        // backend, a shape-drifting older server — is not proof of absence
+        // and must not arm a deletion verdict.
         (
             StatusCode::NOT_FOUND,
-            Json(json!({"exists": false, "error": "not found"})),
+            Json(json!({"exists": false, "code": "missing", "error": "not found"})),
         )
             .into_response()
     }
@@ -113,5 +118,62 @@ pub(crate) async fn store_merge(
             Json(json!({"ok": false, "error": e.to_string()})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+
+    fn test_state(root: &std::path::Path) -> AppState {
+        AppState {
+            store: Arc::new(Store::new(root.to_path_buf())),
+            claude_cmd: vec!["true".into()],
+            log_dir: root.join("logs"),
+            token: None,
+            seq: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    async fn body_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // A session the store has never seen answers 404 carrying the
+    // `code: "missing"` positive-absence signature — the only shape the
+    // A-side probe accepts as proof a session is gone.
+    #[tokio::test]
+    async fn store_exists_404_carries_missing_code() {
+        let root = std::env::temp_dir().join(format!("zp-exists-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("projects/proj-a")).unwrap();
+        let response = store_exists(State(test_state(&root)), AxPath("no-such".to_string())).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["exists"], json!(false));
+        assert_eq!(body["code"], json!("missing"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // A present session answers 200 `{"exists": true}` — unchanged by the
+    // missing-code addition.
+    #[tokio::test]
+    async fn store_exists_200_shape_unchanged() {
+        let root = std::env::temp_dir().join(format!("zp-exists-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("projects/proj-a")).unwrap();
+        std::fs::write(
+            root.join("projects/proj-a/sess-1.jsonl"),
+            "{\"type\":\"user\",\"uuid\":\"u1\"}\n",
+        )
+        .unwrap();
+        let response = store_exists(State(test_state(&root)), AxPath("sess-1".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["exists"], json!(true));
+        std::fs::remove_dir_all(&root).ok();
     }
 }

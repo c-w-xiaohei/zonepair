@@ -118,12 +118,18 @@ impl SessionStore for State {
 /// private execution detail: nothing else may delete session records.
 pub trait SessionReap: SessionStore {
     /// Delete the given sids' records in one commit; returns the sids
-    /// actually removed. Implementations MUST re-validate the zombie
-    /// shape (`state_machine::zombie_shape`) inside the same lock hold
-    /// as the removal — a record that picked up real fields between the
-    /// verdict and the commit (a concurrent journal drain landing a
-    /// register or task intent) is not a zombie anymore, and deleting it
-    /// would silently drop the resurrected intent.
+    /// actually removed. Implementations MUST re-validate each victim's
+    /// reapable shape inside the same lock hold as the removal:
+    /// `reapable_shape(r) = zombie_shape(r) || registered_reap_shape(r)
+    /// || death_shape(r)` — a record that picked up real fields between
+    /// the verdict and the commit (a concurrent journal drain landing a
+    /// register or task intent, a mid-pass tombstone) is none of the
+    /// three death shapes anymore, and deleting it would silently drop
+    /// resurrected intent or user intent. `death_shape` is the file-
+    /// absent Purge victim's shape: those victims share this batch
+    /// commit because their file is already gone — nothing touches the
+    /// execution surface, so the batching licence covers them exactly as
+    /// it covers row 27 zombies and row 20 void expectations.
     ///
     /// Honest limit of the guard: a fresh *pull* intent does NOT trip
     /// it — `merge_pull_pending` only rewrites `pull_pending` itself, so
@@ -136,6 +142,26 @@ pub trait SessionReap: SessionStore {
     /// revival-channel note already classifies as needing a mechanism of
     /// their own.
     fn reap_commit(&mut self, sync_dir: &Path, sids: &[String]) -> Result<Vec<String>>;
+
+    /// Delete ONE purge victim's record in one commit — the third step
+    /// of Purge's file-first sequence (remove file → dir fsync → this).
+    /// Returns `true` when the record was actually removed. The lock
+    /// hold MUST re-validate `death_shape` (`pull` present, `deleted`
+    /// absent, `task` absent): a mid-pass tombstone or task row is user
+    /// intent that outranks the death verdict — the victim is spared
+    /// (`false`) and re-classifies next round. A fresh `pullPending`
+    /// does not spare: under B-confirmed absence that intent's object no
+    /// longer exists, and traffic re-lands it through the resurrection
+    /// channel by design.
+    fn purge_commit(&mut self, sync_dir: &Path, sid: &str) -> Result<bool>;
+}
+
+/// The in-lock re-validation shared by `reap_commit` implementations:
+/// any of the three death shapes licenses the deletion.
+fn reapable_shape(r: &SessionRecord) -> bool {
+    state_machine::zombie_shape(r)
+        || state_machine::registered_reap_shape(r)
+        || state_machine::death_shape(r)
 }
 
 /// Production seam: the batch delete goes through `Shared::commit_state` —
@@ -152,8 +178,8 @@ impl SessionReap for Arc<Shared> {
                 // and backfill arms: the verdict's snapshot predates this
                 // lock acquisition, and traffic landing mid-pass is the
                 // resurrection channel working as designed — never delete
-                // a record that stopped being a zombie.
-                if st.sessions.get(sid).is_some_and(state_machine::zombie_shape) {
+                // a record that stopped being a death shape.
+                if st.sessions.get(sid).is_some_and(reapable_shape) {
                     st.sessions.remove(sid);
                     removed.push(sid.clone());
                 }
@@ -169,6 +195,20 @@ impl SessionReap for Arc<Shared> {
         }
         Ok(removed)
     }
+
+    fn purge_commit(&mut self, _sync_dir: &Path, sid: &str) -> Result<bool> {
+        let mut removed = false;
+        self.commit_state(|st| {
+            if st.sessions.get(sid).is_some_and(state_machine::death_shape) {
+                st.sessions.remove(sid);
+                removed = true;
+            }
+        })?;
+        if removed {
+            self.notify.signal(sid);
+        }
+        Ok(removed)
+    }
 }
 
 /// Test seam: same logic against the bare table.
@@ -177,11 +217,22 @@ impl SessionReap for State {
     fn reap_commit(&mut self, sync_dir: &Path, sids: &[String]) -> Result<Vec<String>> {
         let mut removed = Vec::new();
         for sid in sids {
-            if self.sessions.get(sid).is_some_and(state_machine::zombie_shape) {
+            if self.sessions.get(sid).is_some_and(reapable_shape) {
                 self.sessions.remove(sid);
                 removed.push(sid.clone());
             }
         }
+        state::commit(sync_dir, self)?;
+        Ok(removed)
+    }
+
+    fn purge_commit(&mut self, sync_dir: &Path, sid: &str) -> Result<bool> {
+        let removed = if self.sessions.get(sid).is_some_and(state_machine::death_shape) {
+            self.sessions.remove(sid);
+            true
+        } else {
+            false
+        };
         state::commit(sync_dir, self)?;
         Ok(removed)
     }
@@ -212,12 +263,21 @@ pub struct ReconcileReport {
     pub work: Vec<Work>,
     /// sids whose records were committed to `state.json` this pass.
     pub committed: Vec<String>,
-    /// sids row 27 reaped this pass — records DELETED wholesale in one
+    /// sids row 27/20 reaped this pass — records DELETED wholesale in one
     /// batch commit at pass end (not tombstoned, never resurrected as
     /// rows: traffic or a fresh register rebuilds the shape from
     /// scratch). Distinct from `committed`: nothing was mutated, the
     /// entries are gone.
     pub reaped: Vec<String>,
+    /// sids Purge deleted this pass — file (when present) AND record
+    /// gone, per-record file-first commits for file-present victims,
+    /// the shared batch commit for file-absent ones.
+    pub purged: Vec<String>,
+    /// The mass-absent guard tripped this pass (absents ≥ 8 ∧ absents ×
+    /// 2 ≥ answered). When `armed` is false every Purge/Reap verdict was
+    /// withheld; when armed they executed under the explicit override —
+    /// either way the loud note in `notes` carries the counts.
+    pub guard_tripped: bool,
     /// Non-fatal notes worth a log line (length-truncate, re-deleted files,
     /// suspensions).
     pub notes: Vec<String>,
@@ -593,6 +653,16 @@ struct Snapshot {
 /// independent classify on `Unknown` without the probe being paid at all
 /// (their verdict cannot read it). `previously_suspended` lets the
 /// caller (the pool's runtime overlay) report which sids recovered.
+///
+/// `armed` is the mass-absent guard's sole bypass: a pass driven by a
+/// `sync --confirm-delete` reconcile intent executes its death verdicts
+/// even when the guard trips; every other pass (periodic sweeps, boot,
+/// bare `sync` — all armed=false) withholds them. The guard itself is
+/// pass-level statistics over probe answers: `absents ≥ 8 ∧ absents × 2
+/// ≥ answered` (answered = Present+Absent, Unknown uncounted) trips it,
+/// because a wrong-root/wrong-backend accident's signature is a near-
+/// total absence sweep, while legitimate steady-state cron churn is a
+/// trickle per pass.
 pub fn run<S: SessionReap>(
     mirror: &Path,
     sync_dir: &Path,
@@ -600,14 +670,16 @@ pub fn run<S: SessionReap>(
     kind: PassKind,
     b_probe: &(dyn Fn(&str) -> BProbe + Send + Sync),
     previously_suspended: &dyn Fn(&str) -> bool,
+    armed: bool,
 ) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
-    // Row 27's batch set: reap verdicts are collected through the pass
-    // and committed ONCE at pass end — one commit for the whole pass's
-    // zombies, not one per sid (the batching licence: no execution
-    // surface, so a crash mid-pass leaves survivors classifying
+    // Row 27/20's batch set plus file-absent Purge victims: all three
+    // shapes are pure record deletion (no execution surface — the file
+    // is already gone), so they share ONE commit at pass end (the
+    // batching licence: a crash mid-pass leaves survivors classifying
     // identically next round).
     let mut reap_sids: Vec<String> = Vec::new();
+    let mut purge_batch_sids: Vec<String> = Vec::new();
     // The session set is mirror ∪ records: E7's appearance edge supplies
     // sids the record table has never seen; disappearance is covered by
     // records whose file is gone.
@@ -668,6 +740,53 @@ pub fn run<S: SessionReap>(
     // ── phase 2: bounded-parallel B probing ─────────────────────────
     let bs = probe_parallel(&probe_targets, b_probe);
 
+    // ── the mass-absent guard (E4) ───────────────────────────────────
+    // Pass-level statistics over every probe answer, unbucketed by record
+    // shape: the accident signature is an INDISCRIMINATE absence sweep,
+    // and bucketing would only dilute it. FLOOR=8: a small installation's
+    // total legitimate wipe must not trip the line (and sub-8 accident
+    // loss is bounded); ratio 1/2: "half the store's evidence says the
+    // bytes are gone" is the moral line past which executing irreversible
+    // deletions on autopilot is indefensible. Unknown answers count in
+    // neither number — a B outage shrinks `answered`, which moves the
+    // ratio AWAY from tripping, and the needs_b rows skip the round
+    // anyway: both failure directions fail safe.
+    let mut answered = 0usize;
+    let mut absents = 0usize;
+    for b in bs.values() {
+        match b {
+            BProbe::Present => answered += 1,
+            BProbe::Absent => {
+                answered += 1;
+                absents += 1;
+            }
+            BProbe::Unknown => {}
+        }
+    }
+    let guard_tripped = absents >= 8 && absents * 2 >= answered;
+    if guard_tripped {
+        report.guard_tripped = true;
+        if armed {
+            report.notes.push(format!(
+                "zonepaird: reconcile: mass-absent guard: {absents}/{answered} sessions absent — \
+                 guard tripped but overridden by confirmMassDelete ({absents}/{answered})"
+            ));
+        } else {
+            report.notes.push(format!(
+                "zonepaird: reconcile: mass-absent guard: {absents}/{answered} sessions absent — \
+                 death verdicts withheld; if this deletion is intended, \
+                 re-run: stub-client sync --confirm-delete"
+            ));
+        }
+    }
+    // When the unarmed guard trips, death verdicts are inert this pass:
+    // no file deletion, no record deletion, no batch-set entry — every
+    // other verdict executes normally. The victims re-classify next pass
+    // identically, which is exactly the guard's no-deadlock property:
+    // the loud note repeats until the operator either fixes B or arms a
+    // pass explicitly.
+    let death_withheld = guard_tripped && !armed;
+
     // ── phase 3: serial classify + execution (verbatim pre-D4 logic) ─
     for (sid, snap) in snapshots {
         let Snapshot { rec, probe, path } = snap;
@@ -688,6 +807,38 @@ pub fn run<S: SessionReap>(
         report.verdicts.push((sid.clone(), verdict));
         match verdict.action {
             Action::Steady => {
+                // Row 5's implementation obligation (RFC-0002 §6.1's own
+                // text: reconcile "cleans the task row afterward"): a
+                // `task{published}` shadow row with `pull` present is
+                // deleted in one commit, everything else preserved.
+                // Without this the row is a first-match terminal that
+                // permanently shadows rows 11/18 — the death verdicts
+                // would never reach a genuinely published session. The
+                // `pull`-absent shape is NOT cleaned: publish commits
+                // mint `pull`/`publishedAt`/phase in one transaction, so
+                // that shape is field corruption by construction and
+                // belongs to the row 9/25 family, not this arm.
+                let cleanup_published_task = rec.as_ref().is_some_and(|r| {
+                    r.pull.is_some()
+                        && r.task.as_ref().is_some_and(|t| {
+                            t.phase == state::Phase::Published
+                        })
+                });
+                if cleanup_published_task {
+                    store.mutate_commit(sync_dir, &sid, &mut |rec| {
+                        // Stale-snapshot guard: re-verify both conjuncts
+                        // inside the commit — a mid-pass tombstone or a
+                        // task regression must not lose its row.
+                        if rec.pull.is_some()
+                            && rec.task.as_ref().is_some_and(|t| {
+                                t.phase == state::Phase::Published
+                            })
+                        {
+                            rec.task = None;
+                        }
+                    })?;
+                    report.committed.push(sid.clone());
+                }
                 // Row 16's steady pull session additionally takes the §7.2
                 // length predicate: `pull.cursor` byte count is the anchor.
                 if let Some(pull) = rec.as_ref().and_then(|r| r.pull.clone()) {
@@ -865,21 +1016,76 @@ pub fn run<S: SessionReap>(
                 }
             }
             Action::Reap => {
-                // Row 27: collect only — the deletions land in ONE batch
-                // commit after the pass (see `reap_sids`). No per-sid
-                // work of any kind: the record carries nothing but the
-                // zombie intent, there is no file to touch and nothing
-                // to re-queue — re-queuing its pull would resurrect the
-                // zombie the verdict just condemned, which is exactly
-                // the traffic-driven resurrection channel and must only
+                // Rows 27/20: collect only — the deletions land in ONE
+                // batch commit after the pass (see `reap_sids`). No
+                // per-sid work of any kind: the record carries nothing
+                // but the zombie intent or the void expectation, there
+                // is no file to touch and nothing to re-queue —
+                // re-queuing its pull would resurrect the shape the
+                // verdict just condemned, which is exactly the
+                // traffic-driven resurrection channel and must only
                 // ever be driven by actual traffic.
-                reap_sids.push(sid.clone());
+                if !death_withheld {
+                    reap_sids.push(sid.clone());
+                }
+            }
+            Action::Purge => {
+                // Rows 11/18: B confirmed death — file first, record
+                // last, NEVER the reverse (record-first would leave an
+                // unbound corpse file the fork/orphan rows re-judge —
+                // divergent; file-first crash residue re-classifies to
+                // this same verdict next pass — convergent). The batch
+                // license splits on the pass snapshot's file evidence:
+                // file-present victims pay the full per-record sequence
+                // (crash window stays one record wide); file-absent
+                // victims are pure record deletion and share the reap
+                // batch. A file deleted externally mid-pass is covered
+                // by remove_file's ENOENT tolerance — the snapshot's
+                // staleness cannot widen the window.
+                if death_withheld {
+                    continue;
+                }
+                if probe.exists {
+                    if let Some(p) = path.as_ref() {
+                        match std::fs::remove_file(p) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                // The file refused to die: deleting the
+                                // record now would orphan live bytes into
+                                // the fork/orphan rows. Skip the victim
+                                // this round — it re-classifies next pass.
+                                report.notes.push(format!(
+                                    "{sid}: purge: file removal failed ({e}) — victim skipped this round"
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Some(dir) = p.parent() {
+                            let _ = fsync_dir(dir);
+                        }
+                    }
+                    let removed = store.purge_commit(sync_dir, &sid)?;
+                    if removed {
+                        report.purged.push(sid.clone());
+                    } else {
+                        // death_shape re-validation spared it: a mid-pass
+                        // tombstone or task row outranks the death
+                        // verdict. The file is already gone — organic
+                        // rows re-judge the residue next pass.
+                        report.notes.push(format!(
+                            "{sid}: purge: record spared by in-lock re-validation (mid-pass user intent)"
+                        ));
+                    }
+                } else {
+                    purge_batch_sids.push(sid.clone());
+                }
             }
         }
         // `pullPending` presence is a pull task owed — report it so the
         // pool enqueues without journal involvement (the §9.1-7 replay
-        // path, T-634). A sid the pass just condemned to reap is
-        // excluded: its pending dies with the record.
+        // path, T-634). A sid the pass just condemned to death (Reap or
+        // Purge) is excluded: its pending dies with the record.
         // `deleted` joins the guard as defense-in-depth: bury clears
         // the pending in the same transaction, so a tombstoned record
         // carrying one is production-unreachable — but with the state
@@ -889,7 +1095,7 @@ pub fn run<S: SessionReap>(
             .get(&sid)
             .is_some_and(|r| r.pull_pending.is_some() && r.deleted.is_none())
             && !report.suspended.contains(&sid)
-            && verdict.action != Action::Reap
+            && !matches!(verdict.action, Action::Reap | Action::Purge)
         {
             report.work.push(Work::Pull {
                 sid: sid.clone(),
@@ -900,14 +1106,22 @@ pub fn run<S: SessionReap>(
             report.unsuspended.push(sid.clone());
         }
     }
-    // Row 27 batch commit: one transaction carries the whole pass's
-    // deletions. `reap_commit` re-validates each victim's zombie shape
-    // inside the commit lock — a record that attracted real fields
-    // mid-pass (traffic resurrection racing the pass) is spared rather
-    // than trusted away on a stale snapshot. Sids that survive the
-    // re-check simply classify again next pass; they are not errors.
-    if !reap_sids.is_empty() {
-        let removed = store.reap_commit(sync_dir, &reap_sids)?;
+    // Batch commit: one transaction carries the whole pass's pure-record
+    // deletions — row 27/20 reap victims AND file-absent purge victims,
+    // which are the same execution-free shape (their file is already
+    // gone). `reap_commit` re-validates each victim's death shape inside
+    // the commit lock — a record that attracted real fields mid-pass
+    // (traffic resurrection racing the pass, a mid-drain tombstone) is
+    // spared rather than trusted away on a stale snapshot. Sids that
+    // survive the re-check simply classify again next pass; they are
+    // not errors.
+    let batch: Vec<String> = reap_sids
+        .iter()
+        .chain(purge_batch_sids.iter())
+        .cloned()
+        .collect();
+    if !batch.is_empty() {
+        let removed = store.reap_commit(sync_dir, &batch)?;
         if !removed.is_empty() {
             // The count is the operationally meaningful number (a boot
             // pass on a zombie-infested mirror reaps thousands — joining
@@ -915,9 +1129,23 @@ pub fn run<S: SessionReap>(
             // already lives in `report.verdicts`/`report.reaped`.
             report
                 .notes
-                .push(format!("reaped {} zombie record(s)", removed.len()));
+                .push(format!("reaped {} death-shape record(s)", removed.len()));
         }
-        report.reaped = removed;
+        // Partition the report back along the collection sets: a sid is
+        // `purged` only if this pass collected it as a file-absent purge
+        // victim (row 20/27 victims are never in that set — the shapes
+        // are mutually exclusive by predicate).
+        let batch_set: std::collections::HashSet<&String> = purge_batch_sids.iter().collect();
+        for sid in &removed {
+            if batch_set.contains(sid) {
+                report.purged.push(sid.clone());
+            }
+        }
+        report.reaped = removed
+            .iter()
+            .filter(|sid| !batch_set.contains(*sid))
+            .cloned()
+            .collect();
     }
     Ok(report)
 }
@@ -963,7 +1191,7 @@ mod tests {
         write_session(&mirror, "s2", b"{\"forkedFrom\":{\"sessionId\":\"s1\"}}\n");
         let mut st = State::empty_v3();
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
                 .unwrap();
         let rec = &st.sessions["s2"];
         assert_eq!(rec.task.as_ref().unwrap().phase, state::Phase::Writing);
@@ -992,7 +1220,7 @@ mod tests {
             },
         );
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
                 .unwrap();
         let rec = &st.sessions["s2"];
         assert!(rec.deleted.is_some(), "task+no file → tombstone");
@@ -1019,7 +1247,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(!file.exists(), "re-delete is the reconcile backstop");
@@ -1079,7 +1307,7 @@ mod tests {
             },
         );
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
                 .unwrap();
         assert!(report.work.contains(&Work::Publish { sid: "pub".into() }));
         assert!(report.work.contains(&Work::Pull {
@@ -1113,7 +1341,7 @@ mod tests {
             &mut st,
             PassKind::Startup,
             &b_unknown,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert_eq!(
@@ -1142,7 +1370,7 @@ mod tests {
             &mut st2,
             PassKind::Steady,
             &b_unknown,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(report.suspended.contains(&"s1".to_string()));
@@ -1153,13 +1381,11 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // B-lost session (pull ∧ B 404): row-18 suspend is human-facing —
-    // suspend-for-human, NO healing pull queues (no rebuild, no re-push,
-    // no local delete); the
-    // file stays for review. Same for the materialization-evidence
-    // suspensions: row 15 (stub ∧ non-shell) and the accepted evict
-    // --drop crash-window misjudgment (row 17, pull ∧ no file ∧ full)
-    // must hold evidence instead of self-healing it away.
+    // Suspend verdicts never queue healing pulls: row 15 (stub ∧
+    // non-shell) and row 17 (pull ∧ no file ∧ full, B still holding) are
+    // human-facing evidence holds — no rebuild, no re-push, no local
+    // delete. (Rows 11/18 no longer suspend at all: B-confirmed absence
+    // is a death verdict now, covered by the purge tests.)
     #[test]
     fn suspend_verdicts_never_queue_healing_pulls() {
         let (mirror, sync) = setup("susp-norepull");
@@ -1169,7 +1395,9 @@ mod tests {
         let mut st = State::empty_v3();
         st.sessions.insert(
             "s9".into(),
-            pull_rec("s9", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            // Cursor covers exactly the 8 bytes on disk — clean length
+            // match, or the §7.2 predicate would degrade the control.
+            pull_rec("s9", "zpc1.8.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         st.sessions.insert(
             "s15".into(),
@@ -1182,23 +1410,28 @@ mod tests {
             "s17".into(),
             pull_rec("s17", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
+        // B answers PRESENT: the two human-facing suspensions are "local
+        // loss while B still holds" (row 17) and "tampered/corrupt shell"
+        // (row 15). s9 (pull ∧ file ∧ full ∧ Present) is steady row 16 —
+        // the control.
         let report = run(
             &mirror,
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Absent,
-            &never_suspended,
+            &|_: &str| BProbe::Present,
+            &never_suspended, false,
         )
         .unwrap();
-        for sid in ["s9", "s15", "s17"] {
+        for sid in ["s15", "s17"] {
             assert!(report.suspended.contains(&sid.to_string()), "{sid} suspended");
             assert!(
                 !report.work.iter().any(|w| matches!(w, Work::Pull { sid: s, .. } if s == sid)),
                 "{sid} must not get a healing pull — suspend evidence is held"
             );
         }
-        assert!(file.exists(), "reconcile never deletes on B-loss");
+        assert!(!report.suspended.contains(&"s9".to_string()), "s9 is steady row 16");
+        assert!(file.exists(), "reconcile never deletes on a local-loss suspend");
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
@@ -1226,7 +1459,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         for sid in ["orph", "regd"] {
@@ -1287,6 +1520,9 @@ mod tests {
             fn reap_commit(&mut self, _: &Path, _: &[String]) -> Result<Vec<String>> {
                 Ok(Vec::new())
             }
+            fn purge_commit(&mut self, _: &Path, _: &str) -> Result<bool> {
+                Ok(false)
+            }
         }
         let (mirror, sync) = setup("backfill");
         let mut store = FakeStore(["bonly".to_string()].into_iter().collect());
@@ -1296,7 +1532,7 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &|_: &str| BProbe::Present,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(report
@@ -1322,7 +1558,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+        run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
             .unwrap();
         let d = st.sessions["s1"].deleted.as_ref().unwrap();
         assert!(d.published_at_delete);
@@ -1354,7 +1590,7 @@ mod tests {
             },
         );
         let (probe, _) = probe_session_file(&mirror, Some("projects/lab/s1.jsonl"), "s1");
-        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
             .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         if probe.unreadable {
@@ -1380,7 +1616,7 @@ mod tests {
         rec.materialized = Some(state::Materialized::Unloaded);
         st.sessions.insert("s5".into(), rec);
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
                 .unwrap();
         assert!(report.suspended.is_empty());
         assert!(report.work.is_empty());
@@ -1469,11 +1705,22 @@ mod tests {
         fn reap_commit(&mut self, _: &Path, sids: &[String]) -> Result<Vec<String>> {
             let mut removed = Vec::new();
             for sid in sids {
-                if self.state.sessions.get(sid).is_some_and(state_machine::zombie_shape) {
+                if self.state.sessions.get(sid).is_some_and(reapable_shape) {
                     self.state.sessions.remove(sid);
                     removed.push(sid.clone());
                 }
             }
+            self.commits += 1;
+            Ok(removed)
+        }
+
+        fn purge_commit(&mut self, _: &Path, sid: &str) -> Result<bool> {
+            let removed = if self.state.sessions.get(sid).is_some_and(state_machine::death_shape) {
+                self.state.sessions.remove(sid);
+                true
+            } else {
+                false
+            };
             self.commits += 1;
             Ok(removed)
         }
@@ -1490,21 +1737,28 @@ mod tests {
             st.sessions.insert(format!("z{n}"), zombie_rec());
         }
         // A control: a real pull session sharing the pass — it must not
-        // be touched (and contributes no commit of its own: row 16/13
-        // steady rows commit nothing). No file on disk → row 17
-        // suspends, which also commits nothing.
+        // be touched (and contributes no commit of its own). It answers
+        // Present, so its verdict is steady/suspend, never a death row —
+        // and it keeps the pass's absent count below the guard floor.
         st.sessions.insert(
             "real".into(),
             pull_rec("real", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         let mut store = CountingStore::new(st);
+        let probe = |sid: &str| {
+            if sid == "real" {
+                BProbe::Present
+            } else {
+                BProbe::Absent
+            }
+        };
         let report = run(
             &mirror,
             &sync,
             &mut store,
             PassKind::Steady,
-            &b_absent,
-            &never_suspended,
+            &probe,
+            &never_suspended, false,
         )
         .unwrap();
         for n in 1..=5 {
@@ -1535,12 +1789,14 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // The hard boundary, regression-pinned: `registered` + pullPending
-    // is RFC-0003 §6.3's legitimate pre-state — B answering 404 must
-    // NEITHER consume the pending NOR reap the record; the verdict is
-    // row 20's Hold, the record survives untouched.
+    // Row 27's hard boundary vs row 20's verdict: `registered` +
+    // pullPending is NEVER reapable AS A ZOMBIE (row 27's predicate
+    // demands `registered` absent) — but row 20 reaps the shape in its
+    // own right: under B-confirmed absence the registered expectation is
+    // void, pending or not. The batch-commit licence covers it: the
+    // shape carries no file by predicate.
     #[test]
-    fn registered_pending_is_never_reaped() {
+    fn registered_pending_reaps_via_row20_never_row27() {
         let (mirror, sync) = setup("reapbound");
         let mut st = State::empty_v3();
         st.sessions.insert(
@@ -1560,22 +1816,24 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &b_absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
-        assert!(store.state.sessions.contains_key("legit"));
-        assert!(store.state.sessions["legit"].pull_pending.is_some());
-        assert!(report.reaped.is_empty());
-        assert!(report
+        assert!(!store.state.sessions.contains_key("legit"));
+        assert_eq!(store.commits, 1, "row-20 victims share the one batch commit");
+        assert!(report.reaped.contains(&"legit".to_string()));
+        let v = report
             .verdicts
             .iter()
-            .any(|(s, v)| s == "legit" && v.row == 20));
-        // …and because the record survives, its pending IS owed work —
-        // the requeue suppression applies to reaped sids only.
-        assert!(report.work.contains(&Work::Pull {
-            sid: "legit".into(),
-            force_reset: false
-        }));
+            .find(|(s, _)| s == "legit")
+            .map(|(_, v)| *v)
+            .unwrap();
+        assert_eq!((v.row, v.action), (20, Action::Reap));
+        // The pending dies with the record: no requeue resurrection.
+        assert!(
+            !report.work.iter().any(|w| matches!(w, Work::Pull { sid, .. } if sid == "legit")),
+            "a reaped victim owes no work"
+        );
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
@@ -1594,7 +1852,7 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &b_unknown,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(store.state.sessions.contains_key("z"));
@@ -1607,20 +1865,27 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // The mid-pass resurrection guard: a record that picked up real
-    // fields between verdict and batch commit is NOT a zombie anymore —
-    // `reap_commit`'s in-lock re-validation must spare it. Drives the
-    // State seam directly (the race itself cannot be scripted into one
-    // synchronous pass).
+    // The mid-pass resurrection guard: a record that picked up a task
+    // row between verdict and batch commit is none of the three death
+    // shapes anymore — `reap_commit`'s in-lock re-validation must spare
+    // it. Drives the State seam directly (the race itself cannot be
+    // scripted into one synchronous pass). (A register intent landing
+    // mid-pass does NOT spare the zombie shape anymore: `registered` +
+    // pullPending is row 20's reapable shape — the void expectation is
+    // exactly what the batch now covers.)
     #[test]
     fn reap_commit_spares_resurrected_records() {
         let (mirror, sync) = setup("reapguard");
         let mut st = State::empty_v3();
         st.sessions.insert("z".into(), zombie_rec());
-        // "Traffic lands mid-pass": a register intent fills the slot.
-        st.sessions.get_mut("z").unwrap().registered = Some(state::Registered {
-            kind: "b-owned".into(),
-            at: "t".into(),
+        // "Traffic lands mid-pass": a task row fills the slot — the
+        // record is no longer any death shape.
+        st.sessions.get_mut("z").unwrap().task = Some(Task {
+            file: "projects/lab/z.jsonl".into(),
+            phase: state::Phase::Writing,
+            first_seen: "t".into(),
+            enqueued_at: "t".into(),
+            last_error: None,
         });
         let removed = st.reap_commit(&sync, &["z".to_string()]).unwrap();
         assert!(removed.is_empty(), "resurrected record must be spared");
@@ -1706,7 +1971,7 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &b_absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert_eq!(report.reaped, vec![sid.to_string()]);
@@ -1785,7 +2050,7 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &b_absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert_eq!(report.reaped, vec![sid.to_string()]);
@@ -1820,7 +2085,7 @@ mod tests {
             &mut store,
             PassKind::Steady,
             &|_: &str| BProbe::Present,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(report
@@ -1853,7 +2118,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &b_absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert_eq!(report.reaped, vec!["zd".to_string()]);
@@ -1866,7 +2131,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Present,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(
@@ -1904,7 +2169,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         // Both scan-discovered sids classified — ua is a non-fork orphan
@@ -2052,7 +2317,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Unknown,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         let row = report
@@ -2104,7 +2369,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Unknown,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2169,7 +2434,7 @@ mod tests {
             &mut st,
             PassKind::Steady,
             &|_: &str| BProbe::Absent,
-            &never_suspended,
+            &never_suspended, false,
         )
         .unwrap();
         assert!(
@@ -2270,7 +2535,7 @@ mod tests {
             "p1".into(),
             pull_rec("p1", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
-        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &counter, &never_suspended)
+        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &counter, &never_suspended, false)
             .unwrap();
         let got = probed.lock().unwrap().clone();
         assert!(got.contains(&"z".to_string()), "zombie probed: {got:?}");
@@ -2322,13 +2587,16 @@ mod tests {
             }
         };
         let mut store = CountingStore::new(st);
+        // 10 absents out of 20 answered trips the mass-absent guard —
+        // this test's pass must be armed so its reaps execute (the
+        // guard's own tests cover the withholding semantics).
         let report = run(
             &mirror,
             &sync,
             &mut store,
             PassKind::Steady,
             &probe,
-            &never_suspended,
+            &never_suspended, true,
         )
         .unwrap();
         // Every zombie reaped — its OWN Absent answer, not a neighbor's.
@@ -2386,5 +2654,477 @@ mod tests {
         assert!(probe_parallel(&empty, &probe).is_empty());
         let one = probe_parallel(&["solo".to_string()], &probe);
         assert_eq!(one.get("solo"), Some(&BProbe::Present));
+    }
+
+    // -- Purge execution: rows 11/18 (B-confirmed death) -----------------
+
+    fn published_pull_rec(sid: &str) -> SessionRecord {
+        SessionRecord {
+            published_at: Some("t".into()),
+            ..pull_rec(sid, "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        }
+    }
+
+    // The file-first sequence: a file-present victim loses its FILE first
+    // and its record with the commit — after the pass both are gone.
+    // Rows 11 (publishedAt ∧ file) and 18 (pull ∧ no publishedAt) share
+    // the arm.
+    #[test]
+    fn purge_file_present_deletes_file_then_record() {
+        let (mirror, sync) = setup("purge-file");
+        let f11 = write_session(&mirror, "p11", b"{\"a\":1}\n");
+        let f18 = write_session(&mirror, "p18", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        st.sessions.insert("p11".into(), published_pull_rec("p11"));
+        st.sessions.insert(
+            "p18".into(),
+            pull_rec("p18", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        for (sid, f, row) in [("p11", &f11, 11u8), ("p18", &f18, 18u8)] {
+            assert!(!f.exists(), "{sid}: the mirror file dies first");
+            assert!(
+                !st.sessions.contains_key(sid),
+                "{sid}: the record dies with the commit — hard delete, no tombstone"
+            );
+            assert!(report.purged.contains(&sid.to_string()));
+            let v = report
+                .verdicts
+                .iter()
+                .find(|(s, _)| s == sid)
+                .map(|(_, v)| *v)
+                .unwrap();
+            assert_eq!((v.row, v.action), (row, Action::Purge));
+        }
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // ENOENT tolerance: a victim whose file vanished between snapshot
+    // and execution (external rm — simulated here by the file-absent
+    // batch path) still loses its record. The exact mid-sequence race
+    // cannot be scripted into one synchronous pass, so this pins the
+    // two reachable shapes separately: file-absent victim purges via
+    // the batch.
+    #[test]
+    fn purge_file_absent_victims_share_one_batch_commit() {
+        let (mirror, sync) = setup("purge-batch");
+        let mut st = State::empty_v3();
+        for n in 1..=4 {
+            st.sessions.insert(
+                format!("pa{n}"),
+                pull_rec(&format!("pa{n}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            );
+        }
+        let mut store = CountingStore::new(st);
+        let report = run(
+            &mirror, &sync, &mut store, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        for n in 1..=4 {
+            let sid = format!("pa{n}");
+            assert!(!store.state.sessions.contains_key(&sid), "{sid} purged");
+            assert!(
+                report.purged.contains(&sid),
+                "{sid} reports as purged (file-absent batch victim)"
+            );
+        }
+        assert_eq!(
+            store.commits, 1,
+            "four file-absent purge victims share ONE batch commit"
+        );
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // -- the mass-absent guard (E4) -------------------------------------
+
+    fn absent_pull_state(n: usize) -> State {
+        let mut st = State::empty_v3();
+        for i in 0..n {
+            st.sessions.insert(
+                format!("d{i}"),
+                pull_rec(&format!("d{i}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            );
+        }
+        st
+    }
+
+    // 10 absent out of 10 answered: the guard trips and NOTHING executes —
+    // every victim's record survives, no file is touched, no batch commit
+    // lands, and the loud note carries the counts plus the arming command.
+    #[test]
+    fn guard_withholds_all_death_verdicts_when_tripped() {
+        let (mirror, sync) = setup("guard-trip");
+        write_session(&mirror, "d0", b"{\"a\":1}\n");
+        let mut st = absent_pull_state(10);
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(report.guard_tripped);
+        assert!(report.purged.is_empty(), "zero purges under a tripped guard");
+        assert!(report.reaped.is_empty());
+        for i in 0..10 {
+            assert!(
+                st.sessions.contains_key(&format!("d{i}")),
+                "d{i}'s record survives — the verdict is withheld, not executed"
+            );
+        }
+        assert!(
+            mirror.join("projects/lab/d0.jsonl").exists(),
+            "no file is touched"
+        );
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.contains("mass-absent guard"))
+            .expect("the loud note is mandatory");
+        assert!(note.contains("10/10"), "counts in the note: {note}");
+        assert!(
+            note.contains("stub-client sync --confirm-delete"),
+            "the note carries the arming instruction: {note}"
+        );
+        // …but the verdicts were still classified — the guard blocks
+        // execution, not judgment.
+        assert!(
+            report.verdicts.iter().any(|(_, v)| v.action == Action::Purge),
+            "verdicts classify normally: {:?}",
+            report.verdicts
+        );
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The armed pass is the sole bypass: same shape, armed=true — every
+    // death verdict executes and the note records the override.
+    #[test]
+    fn armed_pass_executes_under_tripped_guard() {
+        let (mirror, sync) = setup("guard-armed");
+        let mut st = absent_pull_state(10);
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, true,
+        )
+        .unwrap();
+        assert!(report.guard_tripped, "the guard still trips — arming overrides, not erases");
+        assert_eq!(report.purged.len(), 10, "every victim purged");
+        for i in 0..10 {
+            assert!(!st.sessions.contains_key(&format!("d{i}")));
+        }
+        let note = report
+            .notes
+            .iter()
+            .find(|n| n.contains("overridden by confirmMassDelete"))
+            .expect("the override is logged");
+        assert!(note.contains("10/10"), "{note}");
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // FLOOR boundary: 7 absents of 7 answered must NOT trip (sub-8
+    // accident loss is bounded, small-installation wipes are legitimate);
+    // 8 of 8 must. Ratio boundary: 8 absents among 17 answered is below
+    // half (8×2=16 < 17) — no trip; 8 among 16 is exactly half — trips.
+    #[test]
+    fn guard_floor_and_ratio_boundaries() {
+        let (mirror, sync) = setup("guard-floor");
+        // 7/7 absent — below the floor: executes.
+        let mut st = absent_pull_state(7);
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(!report.guard_tripped);
+        assert_eq!(report.purged.len(), 7, "sub-floor absents execute normally");
+        std::fs::remove_dir_all(&mirror).unwrap();
+
+        // 8/8 — at the floor: trips.
+        let (mirror, sync) = setup("guard-floor8");
+        let mut st = absent_pull_state(8);
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(report.guard_tripped, "8/8 trips");
+        assert!(report.purged.is_empty());
+        std::fs::remove_dir_all(&mirror).unwrap();
+
+        // 8 absents among 17 answered — just below the half line: no trip.
+        let (mirror, sync) = setup("guard-ratio-low");
+        let mut st = absent_pull_state(8);
+        for i in 0..9 {
+            st.sessions.insert(
+                format!("p{i}"),
+                pull_rec(&format!("p{i}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            );
+        }
+        let probe = |sid: &str| {
+            if sid.starts_with('p') { BProbe::Present } else { BProbe::Absent }
+        };
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &probe, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(!report.guard_tripped, "8/17 is below half — no trip");
+        assert_eq!(report.purged.len(), 8);
+        std::fs::remove_dir_all(&mirror).unwrap();
+
+        // 8 absents among 16 answered — exactly half: trips (×2 ≥).
+        let (mirror, sync) = setup("guard-ratio-half");
+        let mut st = absent_pull_state(8);
+        for i in 0..8 {
+            st.sessions.insert(
+                format!("p{i}"),
+                pull_rec(&format!("p{i}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            );
+        }
+        let probe = |sid: &str| {
+            if sid.starts_with('p') { BProbe::Present } else { BProbe::Absent }
+        };
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &probe, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(report.guard_tripped, "8/16 is exactly half — trips");
+        assert!(report.purged.is_empty());
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // -- crash-window self-healing (E1) ----------------------------------
+
+    // Mid-sequence crash residue: the file is already gone (step ①
+    // completed), the record survived (step ③ never ran). Next pass under
+    // B-Absent: row 17 lets it through, row 10 lets it through — row 18
+    // re-judges Purge and the batch completes the deletion. The published
+    // shape is the BLOCKING-1 form: it must NOT tombstone.
+    #[test]
+    fn purge_crash_residue_converges_next_pass() {
+        let (mirror, sync) = setup("purge-heal");
+        let mut st = State::empty_v3();
+        // Non-published residue: pull ∧ no file ∧ full.
+        st.sessions.insert(
+            "h1".into(),
+            pull_rec("h1", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        // Published residue (the BLOCKING-1 shape): pull ∧ publishedAt ∧
+        // no file ∧ full.
+        st.sessions.insert("h2".into(), published_pull_rec("h2"));
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        for sid in ["h1", "h2"] {
+            assert!(
+                !st.sessions.contains_key(sid),
+                "{sid}: the residue purges — convergent, never suspended or sealed"
+            );
+            let v = report
+                .verdicts
+                .iter()
+                .find(|(s, _)| s == sid)
+                .map(|(_, v)| *v)
+                .unwrap();
+            assert_eq!(
+                (v.row, v.action),
+                (18, Action::Purge),
+                "{sid}: rows 10/17 must let B-absent residue through to row 18"
+            );
+        }
+        // Control: the SAME published shape with B answering PRESENT is
+        // the organic deletion row 10 exists for — tombstone, zero
+        // regression.
+        let (mirror, sync) = setup("purge-heal-ctl");
+        let mut st = State::empty_v3();
+        st.sessions.insert("h2".into(), published_pull_rec("h2"));
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady,
+            &|_: &str| BProbe::Present, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(
+            st.sessions["h2"].deleted.is_some(),
+            "organic post-publish deletion still tombstones under B-Present"
+        );
+        assert!(report.purged.is_empty());
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // -- row 5 task{published} cleanup -----------------------------------
+
+    // The RFC row text's implementation obligation: task{published} ∧
+    // pull → the task row is deleted in one commit, every other field
+    // preserved. Without it row 5 shadows rows 11/18 forever.
+    #[test]
+    fn row5_published_task_row_is_cleaned() {
+        let (mirror, sync) = setup("row5clean");
+        write_session(&mirror, "s", b"1234567");
+        let mut st = State::empty_v3();
+        st.sessions.insert(
+            "s".into(),
+            SessionRecord {
+                task: Some(Task {
+                    file: "projects/lab/s.jsonl".into(),
+                    phase: state::Phase::Published,
+                    first_seen: "t".into(),
+                    enqueued_at: "t".into(),
+                    last_error: None,
+                }),
+                ..pull_rec("s", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            },
+        );
+        run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+            .unwrap();
+        let rec = &st.sessions["s"];
+        assert!(rec.task.is_none(), "the published task row is cleaned");
+        assert!(rec.pull.is_some(), "everything else is preserved");
+        // …and the NEXT pass classifies the same shape through the pull
+        // rows instead of the row-5 shadow — the cleanup is what makes
+        // rows 11/18 reachable for genuinely published sessions.
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        let v = report
+            .verdicts
+            .iter()
+            .find(|(s, _)| s == "s")
+            .map(|(_, v)| *v)
+            .unwrap();
+        assert_eq!((v.row, v.action), (18, Action::Purge));
+        // The corrupt shape (task{published} WITHOUT pull) is NOT cleaned:
+        // it is field corruption by construction and belongs to the
+        // corruption rows, not the cleanup arm. A file must be present —
+        // without one, row 4 (task ∧ no file → terminate+tombstone) leads
+        // row 5 and the shape is not row 5 at all.
+        write_session(&mirror, "c", b"1234567");
+        let mut st2 = State::empty_v3();
+        st2.sessions.insert(
+            "c".into(),
+            SessionRecord {
+                task: Some(Task {
+                    file: "projects/lab/c.jsonl".into(),
+                    phase: state::Phase::Published,
+                    first_seen: "t".into(),
+                    enqueued_at: "t".into(),
+                    last_error: None,
+                }),
+                ..Default::default()
+            },
+        );
+        run(&mirror, &sync, &mut st2, PassKind::Steady, &b_unknown, &never_suspended, false)
+            .unwrap();
+        assert!(
+            st2.sessions["c"].task.is_some(),
+            "pull-absent published task is corruption evidence — never cleaned"
+        );
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // -- in-lock re-validation: mid-pass tombstone spares -----------------
+
+    // `purge_commit` re-validates death_shape inside the commit lock: a
+    // record that picked up a tombstone (mid-pass `sess delete` through
+    // the journal drain) is user intent that outranks the death verdict —
+    // the victim is spared. Drives the seam directly.
+    #[test]
+    fn purge_commit_spares_mid_pass_tombstone() {
+        let (mirror, sync) = setup("purgespare");
+        let mut st = State::empty_v3();
+        st.sessions.insert(
+            "v".into(),
+            pull_rec("v", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        // Death-shape victim: purged normally.
+        assert!(st.purge_commit(&sync, "v").unwrap());
+        assert!(!st.sessions.contains_key("v"));
+        // Tombstoned victim: spared — bury clears pull, so death_shape's
+        // `pull present` conjunct fails.
+        st.sessions.insert(
+            "w".into(),
+            pull_rec("w", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        st.sessions.get_mut("w").unwrap().bury("t", None);
+        assert!(!st.purge_commit(&sync, "w").unwrap(), "tombstone outranks the death verdict");
+        assert!(st.sessions.contains_key("w"));
+        // Task-carrying victim: spared — a task row is live user intent.
+        st.sessions.insert(
+            "x".into(),
+            SessionRecord {
+                task: Some(Task {
+                    file: "projects/lab/x.jsonl".into(),
+                    phase: state::Phase::Validated,
+                    first_seen: "t".into(),
+                    enqueued_at: "t".into(),
+                    last_error: None,
+                }),
+                ..pull_rec("x", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            },
+        );
+        assert!(!st.purge_commit(&sync, "x").unwrap());
+        assert!(st.sessions.contains_key("x"));
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // -- resurrection end to end ------------------------------------------
+
+    // After a purge, traffic rebuilds the session from scratch: the
+    // record is GONE (not sealed), so a fresh pull intent lands on a
+    // blank record — the exact resurrection channel row 27's reap
+    // already proved, now pinned for the death verdict that touches
+    // files. Bit-for-bit: pullPending-only, zero carryover.
+    #[test]
+    fn traffic_resurrection_after_purge() {
+        let (mirror, sync) = setup("purge-resurrect");
+        write_session(&mirror, "ps", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        st.sessions.insert(
+            "ps".into(),
+            pull_rec("ps", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+        )
+        .unwrap();
+        assert_eq!(report.purged, vec!["ps".to_string()]);
+        assert!(!st.sessions.contains_key("ps"));
+        assert!(
+            !mirror.join("projects/lab/ps.jsonl").exists(),
+            "file and record both die"
+        );
+        // Traffic: a fresh pull intent lands through the journal read-in
+        // path — the blank record accepts it as the exact pre-death
+        // zombie shape, ready for a zero-cursor first pull.
+        use crate::sync::persist::journal::{self, Intent};
+        let journal_dir = sync.join("journal");
+        crate::sync::persist::fs::ensure_dir(&journal_dir, 0o700).unwrap();
+        journal::append(
+            &journal_dir,
+            &Intent::Pull {
+                sid: "ps".into(),
+                target: "latest".into(),
+                enqueued_at: "t2".into(),
+            },
+        )
+        .unwrap();
+        journal::consume_ordered(&journal_dir, &sync, &mut st, |_: &State, _| None).unwrap();
+        let rec = &st.sessions["ps"];
+        assert!(rec.pull_pending.is_some(), "the fresh intent lands");
+        assert!(
+            rec.pull.is_none() && rec.deleted.is_none() && rec.published_at.is_none(),
+            "bit-for-bit the blank resurrection shape — no tombstone sealing, no residue"
+        );
+        // And the shape classifies forward: with B answering Present the
+        // pending requeues as pull work — the resurrection channel is
+        // live, not theoretical.
+        let report = run(
+            &mirror, &sync, &mut st, PassKind::Steady,
+            &|_: &str| BProbe::Present, &never_suspended, false,
+        )
+        .unwrap();
+        assert!(report.work.contains(&Work::Pull {
+            sid: "ps".into(),
+            force_reset: false
+        }));
+        assert!(report.purged.is_empty() && report.reaped.is_empty());
+        std::fs::remove_dir_all(&mirror).unwrap();
     }
 }

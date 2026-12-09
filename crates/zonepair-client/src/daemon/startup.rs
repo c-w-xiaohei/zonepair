@@ -27,10 +27,11 @@
 //!    (commit-then-delete per record); under the fail-closed latch the
 //!    replay still lands intents — execution is what suspends.
 //! 7. **recover in-flight work** — `task{validated}` re-enters the publish queue
-//!    (publish is idempotent); `pull` records resume from their
-//!    committed cursor; `pullPending` re-enqueues explicitly (the boot
-//!    scan's arm (c') — the scheduler is event-fed, nothing re-derives
-//!    the pending from the table).
+//!    (publish is idempotent); `pull` records WITHOUT unchanged evidence
+//!    (`lastUnchangedAt` absent) re-enqueue to resume from `pull.cursor`
+//!    (RFC §9.1-7 — the torn-tail resume depends on it); steady pulls with
+//!    unchanged evidence are not mass-enqueued (the §7.2 length predicate
+//!    heals any divergence); `pullPending` re-enqueues explicitly (arm c').
 //! 8. **startup reconcile** — `reconcile::run(PassKind::Startup)`: tombstone
 //!    filter first, then the joint table; the startup length partition
 //!    trusts `len > bytes` as our own torn tail and truncates.
@@ -273,16 +274,18 @@ pub fn boot(
     }
 
     // ── 7. recover in-flight work ───────────────────────────────────
-    // Three independent recovery arms over the same scan: (a) `validated`
-    // re-enters the publish queue — idempotent, safe to redo; (b) `pull`
-    // records re-enqueue to resume from `pull.cursor` (RFC §9.1-7);
-    // (c') `pullPending` re-enqueues explicitly — before the scheduler's
-    // eventization this arm did not exist because pick()'s state scan
-    // resurfaced the pending every round; the scan is gone, so this arm
-    // is now the pending's boot recovery channel. All three are pure
-    // enqueues: key dedup collapses whatever step 6's replay already
-    // fed, and pick()'s eligibility gates do the rest. `writing` holds:
-    // the row itself is the queued state, only ensure-task advances it.
+    // Three recovery arms over the same scan: (a) `validated` re-enters
+    // the publish queue — idempotent, safe to redo; (b) `pull` records
+    // re-enqueue to resume from `pull.cursor` (RFC §9.1-7 — the torn-tail
+    // resume depends on it: startup reconcile truncates the local file to
+    // the committed cursor, and only a fresh pull asks B for the rest);
+    // (c') `pullPending` re-enqueues explicitly (the pending's boot
+    // recovery channel). Arm (b) is O(1) per record now (the pending
+    // key-set dedup), so the 10k-scale enqueue is a fast scan, not the
+    // quadratic storm it used to be. All enqueues are pure: key dedup
+    // collapses whatever step 6's replay already fed, and pick()'s
+    // eligibility gates do the rest. `writing` holds: the row itself is
+    // the queued state, only ensure-task advances it.
     eprintln!("zonepaird: boot step 7/8 enter — recover in-flight work");
     let step7 = Instant::now();
     let mut recovered = 0;
@@ -301,7 +304,19 @@ pub fn boot(
                     pool.enqueue(Work::Publish { sid: sid.clone() });
                     recovered += 1;
                 }
-                if rec.pull.is_some() && rec.materialization().is_full() {
+                if rec.pull.is_some()
+                    && rec.materialization().is_full()
+                    && rec.last_unchanged_at.is_none()
+                {
+                    // Crash-residue resume (RFC §9.1-7): a pull record
+                    // WITHOUT an unchanged round is the torn-tail/in-flight
+                    // shape — startup reconcile truncates the local file to
+                    // the committed cursor, and only a fresh pull asks B for
+                    // the remainder. A steady record (lastUnchangedAt
+                    // present) already completed an unchanged round; it is
+                    // not re-enqueued wholesale (at 17k scale that queue
+                    // storm saturates the scheduler), and any file/cursor
+                    // divergence heals through the §7.2 length predicate.
                     pool.enqueue(Work::Pull {
                         sid: sid.clone(),
                         force_reset: false,
@@ -368,6 +383,10 @@ fn run_reconcile_pass(
         .cloned()
         .collect();
     let mut store = shared.clone();
+    // The boot pass is NEVER armed: confirmations live on journal
+    // intents, and the boot pass answers to no intent — it is boot's
+    // own scan. `armed: false` keeps the mass-absent guard fully armed
+    // against it (a wrong-root boot must not massacre the mirror).
     let report = reconcile::run(
         &shared.mirror,
         &shared.sync_dir,
@@ -375,6 +394,7 @@ fn run_reconcile_pass(
         kind,
         probe.as_ref(),
         &|sid: &str| prev.iter().any(|s| s == sid),
+        false,
     )?;
     {
         let mut s = shared.suspend.lock().unwrap();
@@ -715,8 +735,8 @@ mod tests {
     }
 
     // T-634: step 7 re-queues in-flight work — a `validated` task
-    // resurfaces Publish (arm a); a live `pull` record resumes (arm b);
-    // a `pullPending` re-enqueues explicitly (arm c').
+    // resurfaces Publish (arm a); a steady `pull` record resumes from its
+    // cursor (arm b); a `pullPending` re-enqueues explicitly (arm c').
     #[test]
     fn t634_inflight_recovery_requeues_validated_and_pull() {
         let mirror = tmp("t634");
@@ -766,7 +786,7 @@ mod tests {
         let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             booted.report.recovered, 3,
-            "arm (a) validated + arm (b) pull + arm (c') pullPending"
+            "arm (a) validated + arm (b) steady pull + arm (c') pullPending"
         );
         // Validated → Publish is the top pick (rank 0 beats pull).
         let first = booted.pool.pick().unwrap();
@@ -823,15 +843,13 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // Arm (b) regression pin (RFC §9.1-7): a boot-time record carrying
-    // ONLY `pull` — no `pullPending`, no traffic since — re-enqueues to
-    // resume from its committed cursor. Without this arm the session
-    // goes silent until the next E4 tick or sweep verdict; and because
-    // this shape carries no `pullPending`, the reconcile verdict
-    // emission has nothing to re-push — `recovered` here isolates the
-    // arm completely.
+    // Arm (b): a boot-time record carrying ONLY `pull` (no `pullPending`,
+    // no traffic) resumes from its cursor — RFC §9.1-7's torn-tail
+    // obligation: startup reconcile truncates the local file to the
+    // committed cursor, and only a fresh pull asks B for the remainder.
+    // The enqueue is O(1) per record, so the mass scan is linear.
     #[test]
-    fn boot_recovers_pull_only_record() {
+    fn boot_resumes_steady_pull_records_from_cursor() {
         let mirror = tmp("boot-pullonly");
         let sync = state::ensure_sync_dir(&mirror).unwrap();
         // Cursor covers exactly the file's bytes — a clean steady row
@@ -852,15 +870,73 @@ mod tests {
         state::commit(&sync, &st).unwrap();
 
         let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
-        assert_eq!(booted.report.recovered, 1, "exactly the pull arm fires");
-        let work = booted.pool.pick().expect("arm (b) enqueued the pull");
+        assert_eq!(
+            booted.report.recovered, 1,
+            "the steady pull resumes from its cursor (RFC §9.1-7)"
+        );
+        assert!(
+            matches!(
+                booted.pool.pick(),
+                Some(Work::Pull {
+                    force_reset: false,
+                    ..
+                })
+            ),
+            "boot queues the cursor-resume pull"
+        );
+        drop(booted);
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The boot-storm shape at scale: 10k STEADY pull records (unchanged
+    // evidence present) enqueue nothing — the filter is `lastUnchangedAt
+    // is none`, i.e. crash residue only. The one `pullPending` recovers
+    // (arm c'), and the enqueue path stays O(1).
+    #[test]
+    fn boot_steady_pulls_with_unchanged_evidence_enqueue_nothing() {
+        let mirror = tmp("boot-10k");
+        let sync = state::ensure_sync_dir(&mirror).unwrap();
+        write_file(&mirror, "projects/lab/full.jsonl", b"1234567");
+        let mut st = State::empty_v3();
+        for i in 0..10_000 {
+            st.sessions.insert(
+                format!("s{i}"),
+                SessionRecord {
+                    pull: Some(Pull {
+                        cursor: "zpc1.0.00000000000000000000000000000000".into(),
+                        file: format!("projects/lab/s{i}.jsonl"),
+                    }),
+                    last_unchanged_at: Some("t".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        st.sessions.insert(
+            "pp".into(),
+            SessionRecord {
+                pull_pending: Some(PullPending {
+                    target: "latest".into(),
+                    enqueued_at: "t".into(),
+                    record: None,
+                }),
+                ..Default::default()
+            },
+        );
+        state::commit(&sync, &st).unwrap();
+
+        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        assert_eq!(
+            booted.report.recovered, 1,
+            "steady pulls (unchanged evidence) enqueue nothing; only the pullPending recovers"
+        );
+        let work = booted.pool.pick().expect("the pullPending's pull");
         assert_eq!(
             work,
             Work::Pull {
-                sid: "s1".into(),
+                sid: "pp".into(),
                 force_reset: false
             },
-            "pull-only record resumes from its cursor: {work:?}"
+            "no steady-pull mass: {work:?}"
         );
         drop(booted);
         std::fs::remove_dir_all(&mirror).unwrap();

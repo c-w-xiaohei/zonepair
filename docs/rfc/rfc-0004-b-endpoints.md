@@ -29,7 +29,7 @@ stub-server is a single-listener structure; Bearer middleware hangs on the whole
 
 | Interface | Disposition | Role under new contract |
 |---|---|---|
-| `GET /v1/store/sessions/{id}` (exists) | Retained | CLI diagnostics; no longer a mandatory sync step |
+| `GET /v1/store/sessions/{id}` (exists) | Retained | **Probe carrier of the death verdict** (repositioned by amendment): the reconciliation sweep's per-sid existence probe — the sole evidence channel through which A establishes "B confirms absence" (RFC 0002 §6.1 rows 11/18/20/27). Response contract: a missing session answers `404` with a JSON body carrying `"code":"missing"` — the sole legitimate missing expression, same criterion family as `changes`'s 404 (RFC 0001 §8). Transition-period compatibility: pre-amendment servers express the missing case as `exists:false` + `error:"not found"` (no `code` key); the A-side probe accepts that combination as a legacy signature during the mixed-version window, and the acceptance may be removed once B is upgraded. CLI diagnostics role unchanged; not a mandatory sync step |
 | `GET …/messages` | Retained | CLI and troubleshooting full reads; compatibility floor for first pull on old servers |
 | `PUT …/messages` (merge) | Retained | sess merge CLI's manual write path; **not used by the new sync flow** |
 | `POST …/fork` | Retained | sess CLI's lab role |

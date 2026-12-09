@@ -123,7 +123,14 @@ One file per intent: `<mirror>/.sync/journal/<unix-ms>-<pid>-<seq>.json`, writte
 
 { "op": "reconcile",             // manual sync: full-store reconciliation once
   "scope": "all",
+  "confirmMassDelete": true,      // OPTIONAL, defaults false — arms the pass against the mass-absent guard (§9.2); written only by `sync --confirm-delete` (§6.4)
   "enqueuedAt": "<RFC3339>" }
+
+// Wire-compatibility note: `confirmMassDelete` is an optional key; a consumer not knowing it
+// parses the record as unarmed (default false) — failure direction is safe (the guard still
+// blocks, never the reverse). Replay/merge semantics: multiple reconcile records merge into
+// one pass as before (the op is naturally idempotent), and the armed bit merges by monotone-or —
+// arming only ever accumulates, never retracts (§9.2).
 
 { "op": "evict",                 // reclaim local bytes: stub keeps shell / drop deletes file (§4.5)
   "sid": "<sessionId>",
@@ -150,7 +157,7 @@ Strictly four steps, each corresponding to one crash point:
 
 ### 4.3 Writer consumption (sole writer)
 
-1. Scan the journal directory, read records **in filename order** into `state.json` read-modify-write; commit path `temp file → fsync → atomic rename → directory fsync`; after successful commit, delete the consumed journal file (then fsync the directory). **Commit first, delete second** — reversing it makes a crash landing exactly between the two permanently lose an already-consumed record.
+1. Scan the journal directory, read records **in filename order** into `state.json` read-modify-write; commit path `temp file → fsync → atomic rename → directory fsync`; after successful commit, delete the consumed journal file (then fsync the directory). **Commit first, delete second** — reversing it makes a crash landing exactly between the two permanently lose an already-consumed record. For `reconcile` records this ordering doubles as the persistence backstop of the armed bit: the record file survives until its pass completes, so a daemon crashing mid-armed-pass replays the same record at boot and the confirmation is re-consumed — a crash never loses a confirmation, and no new persistence is needed for it.
 2. Ordering is for determinism, not correctness: two `pull` records for the same session merge by taking max of `pullPending.target` (commutative, holds); different sessions are unrelated.
 3. **Replay holds iff all ops are idempotent** — "commit first, delete second" accepts replay, so every op replayed a second time must be semantically identical to the first. Pinned one by one: `register`/`pull`/`note-remote-delete`/`reconcile`/`hydrate`/`evict --drop` are naturally idempotent; `ensure-task` phases **may only advance, never regress** (a replayed `validated` meeting an already-`published` is a no-op); `evict --stub` replay on an already-stub file is a no-op (skip if the target is already a shell). Without this master rule, "what does a second replay do" is each op's own luck.
 4. **Three special rules for reading in `evict`/`hydrate`**: ① check the tombstone before reading in; on hit, discard the intent — the tombstone means "this session is unwanted", and its semantics overrides any materialization operation; otherwise `evict --stub` would leave a deleted session's shell on disk escaping tombstone suppression; ② `evict` clears that sid's `pullPending` in the same transaction — the "reclaim bytes" intent overrides all in-flight pull intents; otherwise a queued pull would pull the file back after evict lands and evict would never take effect; ③ **evict/hydrate journal files are deleted only after the execution commit (`materialized` lands on disk)** — they produce no `pullPending`-style persistent prerequisite field; if executed literally per "delete right after read-in commit", a crash would silently lose the prune intent: journal deleted, `materialized` unmoved, file still present — nothing happened.
@@ -195,7 +202,7 @@ All high-value triggers are local file evidence; no new process or sync round tr
 | E2 | transport pre-relay | transport | Only when argv judges resume fork: `ensure-task` + publish wait (§8); zero action otherwise | None |
 | E3 | transport post-relay | transport | `pull(sid,"latest")` (merged with same-session E1, idempotent) | None |
 | E4 | Periodic freshness polling | zonepaird internal, no journal | Recently-active sessions ~2s interval `changes`; full-store low-frequency sweep ~60s goes through reconciliation; **skips sessions with `materialized!=full`** (trimmed-state freshness is triggered by traffic/hydrate; no point spinning for them) | No new process; B has no push capability, polling is the only channel |
-| E5 | Manual `sync` | sync CLI | `reconcile(all)` — the only full-store reconciliation trigger; `--wait` judgment in RFC 0002 §9 | Brings up zonepaird (if absent) |
+| E5 | Manual `sync` | sync CLI | `reconcile(all)` — the only full-store reconciliation trigger; `--wait` judgment in RFC 0002 §9. `sync --confirm-delete` writes `confirmMassDelete:true` into the record, arming that pass for death-verdict execution (§6.4, §9.2); bare `sync` never arms | Brings up zonepaird (if absent) |
 | E6 | `sess`/`doctor` CLI | respective CLIs | `sess delete` writes `note-remote-delete` → read in, land tombstone; `doctor` is read-only diagnostics | None |
 | E7 | mirror file-tree changes | zonepaird reconciliation observation, not journal | Appeared → register `task(writing)`; disappeared → task terminated → tombstone | None; periodic reconciliation scan covers it |
 
@@ -233,7 +240,7 @@ Rejected types: `delete-remote` (B reclamation contract undecided), `upload-arbi
 | Transport retries exhausted | Task backs off and re-enqueues 1s→5s→30s capped; cumulative over task budget → `degraded(network)` |
 | `changes` → `reset` | Not a retry: discard local prefix assumption, go whole-file replacement write sequence (§4.4), commit new cursor directly |
 | `changes` → 400 | `degraded(bad-cursor)`: persisted cursor corruption is corruption semantics; disguising it as server divergence masks the corruption; recovery goes through reconciliation, no automatic re-pull |
-| `changes` → 404 | Enter RFC 0002 §6 classification (including B-hasn't-produced-file normal pre-state); **do not consume `pullPending`** — 404 does not equal "caught up"; the intent survives until B produces the file and is satisfied normally (`sync --wait` therefore waits for registered pre-states, matching semantics) |
+| `changes` → 404 | Enter RFC 0002 §6 classification (including B-hasn't-produced-file normal pre-state); **do not consume `pullPending`** — 404 does not equal "caught up"; the intent survives until B produces the file and is satisfied normally (`sync --wait` therefore waits for registered pre-states, matching semantics). The convergence endpoint of this conservative intent-keeping is the death verdict at the sweep boundary — if B's absence is real, the reconciliation pass reaps the record (RFC 0002 §6.1 rows 20/27) and the intent dies with it; the 250ms spin is therefore bounded by one sweep period, never infinite |
 | Pre-persistence `local length != byte count` | `degraded(local-diverged)` → whole-file re-pull |
 | publish → 400 | `degraded(bad-request)`: line validation/sha/id mismatch is terminal caller error; no auto-retry; fork products will not be "fixed" by anyone; suspend loudly for humans |
 | publish → 409 | `degraded(conflict)`: retry and silent merge forbidden; `already:true` counts as `published` |
@@ -247,6 +254,7 @@ Materialization-management commands also hang under `stub-client`: besides `sync
 
 | Command | Intent written | Semantics |
 |---|---|---|
+| `stub-client sync --confirm-delete` | `reconcile{scope:"all", confirmMassDelete:true}` | Arms the pass the intent drives: the mass-absent guard's block is lifted for that pass — the operator explicitly confirms "the large-scale absence on B is intended; execute the death verdicts this pass". Output states it plainly: `sync: reconcile intent enqueued (mass-delete confirmed: death verdicts for B-absent sessions will execute)`. Bare `sync`'s contract is unchanged in letter and spirit: a pure freshness command, never carrying a death-verdict exemption — the guard stays fully armed against every routine action |
 | `stub-client prune <sid>` | `evict{sid, mode:"stub"}` | Reclaim local bytes, keep recognizable shell (opens after stub recipe closes, see §12-9) |
 | `stub-client prune <sid> --drop` | `evict{sid, mode:"drop"}` | File deleted, record stays `unloaded` — **the only form allowed in the first version** |
 | `stub-client prune --older-than <dur>` / `--all-stale` | Fan out multiple `evict`s per condition | Batch: enqueue one per qualifying session; mechanism identical to single, only more intents |
@@ -345,7 +353,7 @@ Each step corresponds to the crash point it prevents:
 4. **Failure-state handover**: detect `state.corrupt-*` → restore global failure state (RFC 0002 §8): orphans all `writing`+permanently suspended, `ensure_published` all "state corrupted, suspended", `sync` errors pointing at the quarantined file; **the log loudly declares the failure-state scope and the reset cost of rebuildable fields** (including "trimming facts lost, everything re-pulled as full", RFC 0002 §8-3). **The failure state's only exit path: human handling of `state.corrupt-*` (fix or delete), next startup lifts it** — `state.corrupt-*` itself is the persistent failure latch; while it remains, every startup re-enters failure state; this is the counterpart of "corruption does not disguise as success": degradation cannot disguise as a permanent verdict either — once a human handles the file, that is the release condition.
 5. **Rebuild in-memory notification channels** [RETIRED with `wait_cursor` — impl/mirror-sync removed]: originally "build a `watch::Sender` for every session with `pull`/`task`/`pullPending`" — its served pinned-cursor waiters have no consumer; `Notify` remains as `Waits::wake`'s in-process wake hint, `subscribe` lazily creates senders. Step order retained to prevent §9.1 numbering drift.
 6. **Replay journal**: all unconsumed records read in filename order → first commit. **Under failure state, replay as usual but all tasks set suspended** — intents are not lost (intents replayed before corruption recovery remain valid), execution halts (degradation semantics are not bypassed by replay).
-7. **Resume in-flight tasks**: `writing`/`validated` re-enter the queue directly (publish is idempotent, redoing is safe); `pull` continues from `pull.cursor`; `pullPending` re-enqueues.
+7. **Resume in-flight tasks**: `writing`/`validated` re-enter the queue directly (publish is idempotent, redoing is safe); `pull` records **without unchanged evidence** (`lastUnchangedAt` absent — the torn-tail/in-flight shape) re-enqueue to resume from `pull.cursor` (startup reconcile truncates the local file to the committed cursor, and only a fresh pull asks B for the remainder); steady pulls with unchanged evidence are not re-enqueued wholesale (at 17k scale that queue storm saturates the scheduler; the §7.2 length predicate heals any divergence); `pullPending` re-enqueues. The enqueue is O(1) per record (pending key-set dedup).
 8. **Run one full reconciliation** (§9.2).
 9. **Enter main loop**: journal discovery (inotify/polling) + E4 polling + periodic reconciliation + self-heartbeat.
 
@@ -353,7 +361,21 @@ Each step corresponds to the crash point it prevents:
 
 Compares the two sides `mirror × sessions`; the scan set is limited to exact-name `<sid>.jsonl` under `projects/**`, excluding `*.zp*`. **Rule order is fixed: tombstone filter first (RFC 0002 §5), then joint judgment (RFC 0002 §6.1's complete table)** — the disposition column's execution surface (delete-again/suspend/backfill `registered`/register `task(writing)`/first-pull build `pull`) is implemented by this document; classification semantics themselves defer to RFC 0002. Length-predicate partitioning (startup truncation vs steady-state bidirectional degraded) defers to RFC 0002 §7.2. **Local file deletion after tombstone read-in is backstopped by this executor**: between tombstone commit and actual deletion there is at most one reconciliation period — the tombstone first suppresses all rebuild/pull/resume, the file itself is then cleaned by "should-be-deleted but still present → delete once more"; in this window the file is present but semantically dead.
 
-**Crash-window precision note**: the "one-record-wide" crash window this executor's atomicity arguments rely on guards the *destructive execution surface* — file deletion, truncation, byte writes. A pure record mutation with no execution surface of its own (RFC 0002 §6.1 row 27's zombie reaping: erasing the record *is* the entire action) is licensed to batch many records into one commit: a crash mid-batch merely reaps fewer zombies this round, and the survivors classify identically next pass. The licence does not extend to any verdict that touches files.
+**Crash-window precision note**: the "one-record-wide" crash window this executor's atomicity arguments rely on guards the *destructive execution surface* — file deletion, truncation, byte writes. A pure record mutation with no execution surface of its own (RFC 0002 §6.1 row 27's zombie reaping: erasing the record *is* the entire action) is licensed to batch many records into one commit: a crash mid-batch merely reaps fewer zombies this round, and the survivors classify identically next pass. The licence does not extend to any verdict that touches files. **Batching never crosses a file execution surface** — this is a bright-line rule: it keeps crash reasoning locally auditable, and no self-healing-equivalence argument opens a case-by-case bypass around it.
+
+**Purge execution sequence** (death verdicts, RFC 0002 §6.1 rows 11/18): per victim, strictly in order —
+
+```text
+① remove the mirror file (<sid>.jsonl) — ENOENT tolerated (the file may already be absent)
+② fsync the parent directory
+③ delete the state.json record in a single commit, re-checking the death shape inside the lock
+```
+
+The order is irreversible. File-first crash residue (file gone, record alive) converges: next pass the probe still answers Absent, rows 10/17 have yielded (their `∧ B ≠ 404` clauses), and row 18 completes the record deletion. Record-first residue (record gone, file alive) diverges: the corpse file re-judges as a no-record shape — with a `forkedFrom` marker it becomes a row-22 publish candidate resurrecting onto B, without one a row-24 permanent orphan. The batch licensing boundary follows: victims with no file execution surface (unloaded, file-already-absent, rows 20/27 wholesale) may share one batch commit; victims with a file present execute the three steps per record, keeping the crash window one record wide.
+
+**Mass-absent guard** (added by amendment): per pass, count `answered` = sids whose probe returned Present or Absent (Unknown excluded) and `absents` = the Absent share. Trigger: `absents ≥ 8 ∧ absents × 2 ≥ answered`. Effect: this pass's entire death-verdict family (Purge and Reap alike) is withheld — no file deletions, no record deletions — with one loud stderr log carrying the counts and the arming instruction; all other verdicts proceed. The guard has **no exemptions**: bare `sync`, periodic sweeps, and every unnamed trigger are all subject to it. The sole bypass is an **armed pass** — one whose driving intent carried `confirmMassDelete:true`. An armed pass still logs the trip (arming overrides the block, not the evidence).
+
+The armed bit propagates by **monotone-or** through the work-merging machinery: journal drain ORs the bit into the enqueued reconcile work; pending/running/cooling-book merges carry it alongside the name set, only ever accumulating (a confirmation cannot be un-confirmed); an intent arriving mid-pass arms the follow-up pass, not the running one — intent-to-pass correspondence is strict; the retry book preserves it until the pass completes, after which it dies with the record — a confirmation's jurisdiction is exactly its intent's lifetime. Boot passes and periodic sweeps are never armed.
 
 ### 9.3 Coverage boundary
 
@@ -375,6 +397,8 @@ The SDK helper is outside the writer and unmodifiable under zero patches; coordi
 | File deleted during in-flight published-confirmation window | File disappears after `published`+`publishedAt` committed | Tombstone `{publishedAtDelete:true}` — semantics = not rolled back at publish time |
 | `forkSession` picks a stub session as source | Stub file too short, cannot find compact boundary | Goes through the defined F03 fallback (degrading without corruption): if the fork source cannot get a boundary, generate a branch file via the "no boundary" path; window ≈ freshness Δ, doctor-observable. **Unreachable in v1** (gated by `--stub`) |
 | `getSessionInfo`/`forkSession` reads file mid-append | Torn tail line during write() | Tolerated as normal "tail line incomplete": opencode must already tolerate crash torn tails; a half line read in at worst misses the last record; no read lock added (helper is an unpatched third party) |
+
+Death-verdict note on this table (added by amendment): the two organic-deletion rows above (validation-failed `deleteSession`/release deletes; file deleted during the in-flight published-confirmation window) behave exactly as written while B answers normally. If the same shapes meet B-absent — an out-of-band deletion on B (cron) got there first — death semantics take priority: row 10 yields to row 18 (RFC 0002 §6.1), the record is purged rather than tombstoned, and the `publishedAtDelete` handover dies with the record — its reclamation object no longer exists on B.
 
 ## 11. Use-case family quick reference
 
@@ -399,6 +423,10 @@ The SDK helper is outside the writer and unmodifiable under zero patches; coordi
 8. **Polling cost upper bound**: 45-session sweep at 4 concurrency + `unchanged` empty responses ≈12 requests/round; E4's active-set TTL and sweep frequency are cost knobs.
 9. **Stub byte recipe not closed**: what byte content lets `getSessionInfo` reliably recognize while being distinguishable from normal files by reconciliation remains an evidence gate (design archive F02/Q6/Q2 not all passed). **The first version of `prune` only allows `--drop`; `--stub` mode (E1 automatic hydrate, stub-state classification rows) opens after recipe verification** — the mechanism and fields are already in place in RFC 0002/0003; what's missing is only the evidence of "what the shell looks like".
 10. **Batch prune predicates imprecise**: `--older-than`/`--all-stale` approximate "how long since touched" via `lastUnchangedAt`+traffic table; wrong predicates only over-trim without data loss (hydrate reversible); precise liveness judgment requires reading the adapter SessionRecord, same doctor read domain as §8.2's boundary spot-check.
+11. **A mirror is not a backup** (added by amendment): an out-of-band deletion on B propagates irreversibly to A's mirror — once B confirms absence, the death verdict deletes the local bytes too, and after both sides delete, the bytes are unrecoverable. Bytes worth keeping must be archived before deletion on B.
+12. **Guard escape for partial accidents**: the mass-absent guard triggers at `absents × 2 ≥ answered`; a partial migration accident affecting less than half the answered set escapes it and executes. Declared residual — the guard defends systemic misrouting signatures (near-total absence), not small-scale mistakes.
+13. **`--confirm-delete` human-factor residual**: the flag is loud and off by default, but nothing mechanically prevents an operator from habitually arming without reading the evidence — same nature as rsync `--max-delete=0`. The mechanism's defense ends at making the flag conspicuous and making the evidence precede it.
+14. **Row-10 compound-window residual**: a crash mid-Purge *and* an independent probe flap to Unknown on the following pass can land the residue on row 10's tombstone — a two-event intersection, declared rather than eliminated (the reverse choice degrades organic-deletion suppression on every outage deterministically; RFC 0002 §6.1).
 
 ## 13. Provenance
 

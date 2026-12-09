@@ -36,7 +36,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,11 @@ pub enum Work {
     /// One whole-mirror reconciliation pass. `names` are journal record
     /// files to delete after the pass completes (commit-then-execute-
     /// then-delete, mirroring §4.3-1's ordering for deferred records).
-    Reconcile { names: Vec<String> },
+    /// `armed` carries the intents' merged `confirmMassDelete` — the sole
+    /// mass-absent-guard bypass (RFC-0003-zonepaird §9.2): it propagates
+    /// monotone-or across every merge/forward point and dies with the
+    /// work when the pass completes (Done).
+    Reconcile { names: Vec<String>, armed: bool },
 }
 
 impl Work {
@@ -258,6 +262,14 @@ pub struct Pool {
     ctx: ExecCtx,
     policy: RetryPolicy,
     pending: Mutex<VecDeque<(u64, Work)>>,
+    /// Key mirror of `pending` — the enqueue dedup's O(1) fast lane.
+    /// Never consulted for reconcile work's merge scan (that scan is
+    /// gated on `contains("reconcile")`); insertions happen inside the
+    /// `pending` hold, so the two never diverge. Lock order: `pending`
+    /// before `pending_keys`, and both before `running`/`books` (nested
+    /// holds never reverse) — the enqueue dedup briefly holds all of
+    /// them in exactly this sequence.
+    pending_keys: Mutex<HashSet<String>>,
     books: Mutex<Books>,
     /// Running keys — dedup + dispatch bookkeeping.
     running: Mutex<HashSet<String>>,
@@ -271,6 +283,13 @@ pub struct Pool {
     /// pass was already running — `finish` schedules them as one
     /// follow-up pass so no intent is lost mid-scan.
     reconcile_names: Mutex<Vec<String>>,
+    /// Monotone-or merge of the mid-pass arrivals' `armed` bits, paired
+    /// with `reconcile_names`: extracted together at pass completion so
+    /// the follow-up pass carries exactly the confirmations of the
+    /// intents that arrived during its predecessor — no cross-pass leak
+    /// (an armed intent reaching an unarmed pass in flight arms the
+    /// follow-up, never the pass already running).
+    reconcile_armed: AtomicBool,
     /// Deferred journal record names already represented as work.
     /// Deferred records stay on disk until their commit lands
     /// (commit-then-delete, §4.3-4③), so every `drain_journal` re-reads
@@ -288,12 +307,14 @@ impl Pool {
             ctx,
             policy: RetryPolicy::default(),
             pending: Mutex::new(VecDeque::new()),
+            pending_keys: Mutex::new(HashSet::new()),
             books: Mutex::new(Books::new()),
             running: Mutex::new(HashSet::new()),
             running_sids: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
             exec: None,
             reconcile_names: Mutex::new(Vec::new()),
+            reconcile_armed: AtomicBool::new(false),
             deferred_names: Mutex::new(HashSet::new()),
         })
     }
@@ -324,38 +345,61 @@ impl Pool {
     /// schedule one pass, but every record must be deleted afterwards —
     /// merging into a cooling book is what keeps a record drained during
     /// the book's cooldown from being silently dropped by key dedup.
+    /// The dedup is key-set indexed (`pending_keys`) rather than a scan
+    /// — boot recovery enqueues thousands of records in one scan and a
+    /// quadratic probe would tax the whole shape back into existence.
+    /// `armed` merges monotone-or everywhere a reconcile merges: a
+    /// confirmation never retracts, and dropping one silently would
+    /// deadlock a legitimate mass deletion behind the guard.
     pub fn enqueue(&self, work: Work) {
         let key = work.key();
         let mut pending = self.pending.lock().unwrap();
-        if let Work::Reconcile { names } = &work {
-            if let Some((_, Work::Reconcile { names: existing })) =
-                pending.iter_mut().find(|(_, w)| matches!(w, Work::Reconcile { .. }))
-            {
-                existing.extend(names.iter().cloned());
-                return;
+        let mut keys = self.pending_keys.lock().unwrap();
+        if let Work::Reconcile { names, armed } = &work {
+            if keys.contains("reconcile") {
+                if let Some((_, Work::Reconcile { names: existing, armed: ea })) =
+                    pending.iter_mut().find(|(_, w)| matches!(w, Work::Reconcile { .. }))
+                {
+                    existing.extend(names.iter().cloned());
+                    *ea = *ea || *armed;
+                    return;
+                }
             }
             if self.running.lock().unwrap().contains("reconcile") {
                 // A pass is scanning right now and cannot see this intent's
                 // commits — schedule a follow-up pass once it finishes.
+                // The armed bit rides beside the names monotone-or: the
+                // intent/pass correspondence is exact (this pass is NOT
+                // armed — it started without the confirmation).
                 self.reconcile_names
                     .lock()
                     .unwrap()
                     .extend(names.iter().cloned());
+                if *armed {
+                    self.reconcile_armed.store(true, Ordering::Relaxed);
+                }
                 return;
             }
             if let Some(book) = self.books.lock().unwrap().map.get_mut("reconcile") {
-                if let Work::Reconcile { names: existing } = &mut book.work {
+                if let Work::Reconcile { names: existing, armed: ea } = &mut book.work {
                     existing.extend(names.iter().cloned());
+                    *ea = *ea || *armed;
                     return;
                 }
             }
         }
-        if pending.iter().any(|(_, w)| w.key() == key)
+        if keys.contains(&key)
             || self.books.lock().unwrap().map.contains_key(&key)
             || self.running.lock().unwrap().contains(&key)
         {
             return;
         }
+        // The `pending` hold never releases across this pair mutation,
+        // and every writer of the pair (here and pick()'s loser
+        // restoration) does so inside that same hold — the set can
+        // neither miss a queue entry nor outlive one.
+        keys.insert(key);
+        drop(keys);
         pending.push_back((self.seq.fetch_add(1, Ordering::Relaxed), work));
     }
 
@@ -406,8 +450,24 @@ impl Pool {
             .cloned()
             .collect();
         drop(seen);
+        // `armed` is monotone-or of the freshly-consumed records'
+        // `confirmMassDelete` — multi-record merging IS one pass, and an
+        // explicit confirmation among them must survive the merge.
+        // Records already represented as work (filtered out of `fresh`)
+        // contributed their armed bit on first consumption; re-reading
+        // them must not re-arm.
+        let armed = report.consumed.iter().any(|entry| {
+            fresh.contains(&entry.name)
+                && matches!(
+                    &entry.intent,
+                    Some(Intent::Reconcile {
+                        confirm_mass_delete: true,
+                        ..
+                    })
+                )
+        });
         if !fresh.is_empty() {
-            self.enqueue(Work::Reconcile { names: fresh });
+            self.enqueue(Work::Reconcile { names: fresh, armed });
         }
         // The eventized candidate feed: `pullPending` and `task.validated`
         // have exactly one write point each — this very consumption path
@@ -485,9 +545,13 @@ impl Pool {
             self.degrade_work(&work, "network");
         }
         // Pending drains in full — losers return below, keeping order.
+        // The key mirror empties with it (same hold) and losers re-key
+        // when they are pushed back.
         let drained: Vec<(u64, Work)> = {
             let mut pending = self.pending.lock().unwrap();
-            pending.drain(..).collect()
+            let keys_cleared: Vec<(u64, Work)> = pending.drain(..).collect();
+            self.pending_keys.lock().unwrap().clear();
+            keys_cleared
         };
         for (seq, work) in &drained {
             candidates.push((work.rank(), *seq, work.clone()));
@@ -555,6 +619,7 @@ impl Pool {
             let mut pending = self.pending.lock().unwrap();
             for (seq, work) in drained {
                 if chosen_key.as_deref() != Some(work.key().as_str()) {
+                    self.pending_keys.lock().unwrap().insert(work.key());
                     pending.push_back((seq, work));
                 }
             }
@@ -618,7 +683,7 @@ impl Pool {
             Work::Materialize { name, intent } => {
                 run_materialize(&self.ctx, name, intent).await
             }
-            Work::Reconcile { .. } => self.run_reconcile().await,
+            Work::Reconcile { armed, .. } => self.run_reconcile(*armed).await,
         }
     }
 
@@ -628,8 +693,10 @@ impl Pool {
     /// clean) — a pull-degraded sid with a clean verdict stays overlaid
     /// until a fresh intent re-arms it, matching §6.3's "recovery's only
     /// path = a new intent". Produced work is enqueued; committed sids wake
-    /// waiters.
-    async fn run_reconcile(&self) -> TaskOutcome {
+    /// waiters. `armed` is the work's merged `confirmMassDelete` — the
+    /// mass-absent guard's sole bypass, consumed by the guard inside the
+    /// pass (RFC-0003-zonepaird §9.2).
+    async fn run_reconcile(&self, armed: bool) -> TaskOutcome {
         let shared = self.ctx.shared.clone();
         let probe = Arc::clone(&self.ctx.b_probe);
         let prev: Vec<String> = {
@@ -644,6 +711,7 @@ impl Pool {
             PassKind::Steady,
             probe.as_ref(),
             &|sid: &str| prev.iter().any(|s| s == sid),
+            armed,
         ) {
             Ok(report) => {
                 {
@@ -697,16 +765,25 @@ impl Pool {
                         std::slice::from_ref(name),
                     );
                 }
-                if let Work::Reconcile { names } = work {
+                if let Work::Reconcile { names, .. } = work {
                     // Deferred record deletion (§4.3-1 ordering): the pass
                     // completed, now its journal records may go. Names that
                     // arrived mid-pass schedule a follow-up pass — their
                     // records still exist and still need a pass over the
-                    // intents they committed.
+                    // intents they committed. The mid-pass armed merge is
+                    // extracted atomically with the names: it arms the
+                    // follow-up exactly as far as the intents behind it
+                    // confirmed, and resets to false either way — a Done
+                    // pass's own armed bit dies with the work and never
+                    // leaks into the next pass.
                     let _ = delete_journal_records(&self.ctx.shared.journal_dir, names);
                     let extra = std::mem::take(&mut *self.reconcile_names.lock().unwrap());
+                    let extra_armed = self.reconcile_armed.swap(false, Ordering::Relaxed);
                     if !extra.is_empty() {
-                        self.enqueue(Work::Reconcile { names: extra });
+                        self.enqueue(Work::Reconcile {
+                            names: extra,
+                            armed: extra_armed,
+                        });
                     }
                 }
                 if let Work::Pull { sid, force_reset: true } = work {
@@ -1086,7 +1163,7 @@ mod tests {
         }
         let pool = Pool::new(ExecCtx::new(shared.clone()));
         pool.drain_journal().unwrap();
-        pool.enqueue(Work::Reconcile { names: vec![] });
+        pool.enqueue(Work::Reconcile { names: vec![], armed: false });
         pool.enqueue(Work::Materialize {
             name: "1-1-1.json".into(),
             intent: Intent::Evict {
@@ -1286,6 +1363,7 @@ mod tests {
             &shared.journal_dir,
             &Intent::Reconcile {
                 enqueued_at: "t".into(),
+                confirm_mass_delete: false,
             },
         )
         .unwrap();
@@ -1314,6 +1392,7 @@ mod tests {
         pool.finish(
             &Work::Reconcile {
                 names: vec![name.clone()],
+                armed: false,
             },
             TaskOutcome::Done,
         );
@@ -1332,7 +1411,7 @@ mod tests {
             sid: "s1".into(),
             force_reset: false,
         });
-        pool.enqueue(Work::Reconcile { names: vec![] });
+        pool.enqueue(Work::Reconcile { names: vec![], armed: false });
         // Rank order first: the background pull outranks reconcile.
         let first = pool.pick().unwrap();
         assert!(
@@ -1360,18 +1439,20 @@ mod tests {
     // T-11 #4: a steady-state `Work::Reconcile` must print `report.notes`
     // to stderr — the boot pass already did (startup::run_reconcile_pass)
     // but the pool's execute body dropped them. stderr cannot be
-    // captured in-process, so the flagged re-entry plants a BLostRecovery
-    // record and runs `run_one(Work::Reconcile)` for real; the unflagged
-    // arm re-invokes this test binary as a child under `--nocapture`
-    // and asserts on the child's captured stderr.
+    // captured in-process, so the flagged re-entry plants a row-17
+    // ManualDecision record and runs `run_one(Work::Reconcile)` for real;
+    // the unflagged arm re-invokes this test binary as a child under
+    // `--nocapture` and asserts on the child's captured stderr.
     #[tokio::test]
     async fn t11_steady_reconcile_notes_reach_stderr() {
         const FLAG: &str = "ZP_T11_EMIT_RECONCILE";
         if std::env::var_os(FLAG).is_some() {
-            // Emit half: pull record + live file + B 404 → row 18
-            // `suspended (BLostRecovery)` through the real run_one path.
+            // Emit half: pull record + NO file + B Present → row 17
+            // `suspended (ManualDecision)` through the real run_one path.
+            // (Row 18 is Purge now — B-confirmed death deletes, it does
+            // not suspend; a suspension note needs the B-still-has-it
+            // local-loss shape.)
             let (mirror, shared) = setup("t11-emit");
-            write_file(&mirror, "projects/lab/s1.jsonl", b"{\"a\":1}\n");
             shared
                 .commit_state(|st| {
                     st.sessions.insert(
@@ -1390,14 +1471,14 @@ mod tests {
                 shared: shared.clone(),
                 base: None,
                 token: None,
-                b_probe: Arc::new(|_| BProbe::Absent),
+                b_probe: Arc::new(|_| BProbe::Present),
             };
             let pool = Pool::new(ctx);
             let outcome = pool
-                .run_one(&Work::Reconcile { names: vec![] })
+                .run_one(&Work::Reconcile { names: vec![], armed: false })
                 .await;
             assert_eq!(outcome, TaskOutcome::Done);
-            assert!(pool.is_suspended("s1"), "BLostRecovery must suspend s1");
+            assert!(pool.is_suspended("s1"), "ManualDecision must suspend s1");
             std::fs::remove_dir_all(&mirror).unwrap();
             return;
         }
@@ -1416,7 +1497,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(
-            stderr.contains("zonepaird: reconcile: s1: suspended (BLostRecovery)"),
+            stderr.contains("zonepaird: reconcile: s1: suspended (ManualDecision)"),
             "steady reconcile notes must reach stderr: {stderr}"
         );
     }
@@ -1743,6 +1824,240 @@ mod tests {
                 .any(|(_, w)| w.key() == work.key()),
             "same-key enqueue after the degrade must not be dedup-rejected"
         );
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The enqueue dedup is key-set indexed, not a scan: N enqueues of
+    // distinct sids followed by N duplicate enqueues must settle at
+    // exactly N pending entries — and the key mirror must match the
+    // queue entry-for-entry (the invariant the O(1) fast lane lives on).
+    // This is the boot-storm shape: boot recovery enqueues thousands of
+    // records in one scan, and a quadratic membership probe would tax
+    // the recovery back into minutes at production scale.
+    #[tokio::test]
+    async fn enqueue_dedup_uses_key_set_not_scan() {
+        let (mirror, shared) = setup("dedup-keys");
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        for i in 0..300 {
+            pool.enqueue(Work::Pull {
+                sid: format!("s{i}"),
+                force_reset: false,
+            });
+        }
+        // Duplicate enqueues of every key: all absorbed.
+        for i in 0..300 {
+            pool.enqueue(Work::Pull {
+                sid: format!("s{i}"),
+                force_reset: false,
+            });
+        }
+        assert_eq!(pool.pending.lock().unwrap().len(), 300);
+        assert_eq!(
+            pool.pending_keys.lock().unwrap().len(),
+            300,
+            "the key mirror must track the queue entry-for-entry"
+        );
+        // One pick round drains and restores losers: the mirror must
+        // survive the drain/restore cycle intact, minus the chosen key.
+        let first = pool.pick().expect("a candidate");
+        pool.finish(&first, TaskOutcome::Done);
+        assert_eq!(pool.pending.lock().unwrap().len(), 299);
+        assert_eq!(pool.pending_keys.lock().unwrap().len(), 299);
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // armed merges monotone-or at the PENDING merge point: an unarmed
+    // pass pending, an armed record merging into it arms the merged
+    // pass — and the reverse order never disarms.
+    #[tokio::test]
+    async fn armed_merges_monotone_or_in_pending() {
+        let (mirror, shared) = setup("armed-pending");
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        // Unarmed first, armed merges in.
+        pool.enqueue(Work::Reconcile {
+            names: vec!["a.json".into()],
+            armed: false,
+        });
+        pool.enqueue(Work::Reconcile {
+            names: vec!["b.json".into()],
+            armed: true,
+        });
+        assert_eq!(pool.pending.lock().unwrap().len(), 1, "reconcile merges, never duplicates");
+        match &pool.pending.lock().unwrap()[0].1 {
+            Work::Reconcile { names, armed } => {
+                assert!(armed, "armed monotone-or survives the merge");
+                assert_eq!(names.len(), 2);
+            }
+            w => panic!("{w:?}"),
+        }
+        // The reverse direction: unarmed must NOT disarm an armed entry.
+        pool.enqueue(Work::Reconcile {
+            names: vec!["c.json".into()],
+            armed: false,
+        });
+        match &pool.pending.lock().unwrap()[0].1 {
+            Work::Reconcile { names, armed } => {
+                assert!(armed, "monotone-or — never retracts");
+                assert_eq!(names.len(), 3);
+            }
+            w => panic!("{w:?}"),
+        }
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The mid-pass correspondence (RFC-0003-zonepaird §9.2): an armed
+    // intent arriving while an UNARMED pass runs does not retroactively
+    // arm the pass in flight — the follow-up carries the confirmation.
+    #[tokio::test]
+    async fn mid_pass_armed_arrival_arms_followup_not_current() {
+        let (mirror, shared) = setup("armed-midpass");
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            armed: false,
+        });
+        let current = pool.pick().expect("unarmed pass picks");
+        assert!(
+            matches!(current, Work::Reconcile { armed: false, .. }),
+            "the pass in flight is unarmed: {current:?}"
+        );
+        // Mid-pass: an armed intent lands. "reconcile" is running, so the
+        // arrival stashes in reconcile_names (+ the armed side-channel).
+        pool.enqueue(Work::Reconcile {
+            names: vec!["mid.json".into()],
+            armed: true,
+        });
+        assert!(pool.pending.lock().unwrap().is_empty(), "mid-pass arrivals never queue behind the running pass");
+        // The pass in flight is untouched — its own work struct is what
+        // `run_one` saw, unarmed. finish() extracts the stash.
+        pool.finish(&current, TaskOutcome::Done);
+        let follow = pool.pick().expect("the follow-up pass");
+        assert!(
+            matches!(follow, Work::Reconcile { armed: true, .. }),
+            "the confirmation arms exactly the follow-up: {follow:?}"
+        );
+        pool.finish(&follow, TaskOutcome::Done);
+        assert!(pool.pick().is_none(), "no further passes — the intent chain is complete");
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // Retry books clone the work verbatim: armed survives the cooling
+    // round (one confirmation covers the pass family the intent drives,
+    // until completion).
+    #[tokio::test]
+    async fn retry_book_preserves_armed() {
+        let (mirror, shared) = setup("armed-retry");
+        let pool = Pool::new(ExecCtx::new(shared.clone())).with_policy(fast_policy());
+        let work = Work::Reconcile {
+            names: vec!["r.json".into()],
+            armed: true,
+        };
+        pool.finish(&work, TaskOutcome::Retry("transient".into()));
+        {
+            let books = pool.books.lock().unwrap();
+            match &books.map["reconcile"].work {
+                Work::Reconcile { armed, .. } => assert!(armed, "the cooling book keeps the confirmation"),
+                w => panic!("{w:?}"),
+            }
+        }
+        // A mid-cooldown UNARMED arrival merges into the book without disarming.
+        pool.enqueue(Work::Reconcile {
+            names: vec!["s.json".into()],
+            armed: false,
+        });
+        match &pool.books.lock().unwrap().map["reconcile"].work {
+            Work::Reconcile { names, armed } => {
+                assert!(armed, "monotone-or in the book merge");
+                assert_eq!(names.len(), 2, "names merge into the cooling book");
+            }
+            w => panic!("{w:?}"),
+        }
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // Done is the confirmation's death: the armed bit never leaks into
+    // passes that follow the intent's lifecycle. After finish(Done) a
+    // fresh unarmed pass queues unarmed.
+    #[tokio::test]
+    async fn armed_dies_with_the_completed_pass() {
+        let (mirror, shared) = setup("armed-done");
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            armed: true,
+        });
+        let pass = pool.pick().unwrap();
+        pool.finish(&pass, TaskOutcome::Done);
+        // The Done pass stashed nothing; a brand-new unarmed intent is
+        // exactly what it says.
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            armed: false,
+        });
+        let next = pool.pick().unwrap();
+        assert!(
+            matches!(next, Work::Reconcile { armed: false, .. }),
+            "a fresh pass carries no inherited confirmation: {next:?}"
+        );
+        pool.finish(&next, TaskOutcome::Done);
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The journal-side merge (RFC-0003-zonepaird §4.1 armed merging):
+    // two reconcile records, one armed one unarmed, consumed in one
+    // drain merge into ONE work carrying armed=true.
+    #[tokio::test]
+    async fn journal_merge_mixed_armed_records_arms_the_pass() {
+        let (mirror, shared) = setup("armed-journal");
+        journal::append(
+            &shared.journal_dir,
+            &Intent::Reconcile {
+                enqueued_at: "t".into(),
+                confirm_mass_delete: false,
+            },
+        )
+        .unwrap();
+        journal::append(
+            &shared.journal_dir,
+            &Intent::Reconcile {
+                enqueued_at: "t2".into(),
+                confirm_mass_delete: true,
+            },
+        )
+        .unwrap();
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        let report = pool.drain_journal().unwrap();
+        assert_eq!(report.reconcile_records.len(), 2, "both records merge into one pass");
+        match &pool.pending.lock().unwrap()[0].1 {
+            Work::Reconcile { names, armed } => {
+                assert!(armed, "one confirmed record arms the merged pass");
+                assert_eq!(names.len(), 2, "both records delete after the pass");
+            }
+            w => panic!("{w:?}"),
+        }
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The control: two UNARMED records never arm anything.
+    #[tokio::test]
+    async fn journal_merge_unarmed_records_stay_unarmed() {
+        let (mirror, shared) = setup("unarmed-journal");
+        for t in ["t", "t2"] {
+            journal::append(
+                &shared.journal_dir,
+                &Intent::Reconcile {
+                    enqueued_at: t.into(),
+                    confirm_mass_delete: false,
+                },
+            )
+            .unwrap();
+        }
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        pool.drain_journal().unwrap();
+        match &pool.pending.lock().unwrap()[0].1 {
+            Work::Reconcile { armed, .. } => assert!(!armed),
+            w => panic!("{w:?}"),
+        }
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 }

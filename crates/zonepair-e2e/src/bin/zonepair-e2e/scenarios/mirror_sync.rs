@@ -88,18 +88,21 @@ pub(crate) async fn t701_publish_wait_lifecycle(server: &Server) {
     stub.wait_exit(Duration::from_secs(10));
     drop(stub);
 
-    // A following reconcile pass must leave the terminal row untouched —
-    // `published` is a durable terminal (row 5 → Steady), `publishedAt`
-    // + `pull` persist, nothing regresses.
+    // A following reconcile pass must clean the task row while keeping the
+    // terminal facts — RFC-0002 row 5's implementation obligation: the
+    // `task{published}` shadow row is deleted once reconcile sees it, and
+    // `publishedAt` + `pull` (the authoritative terminal evidence that
+    // `ensure_published` reads) persist. Without the cleanup, row 5 would
+    // shadow rows 11/18 forever for genuinely published sessions.
     write_reconcile_intent(&home);
     wait_state(
-        "reconcile leaves the published terminal intact",
+        "reconcile cleans the published task row and keeps the terminal facts",
         &home,
         Duration::from_secs(20),
         |st| {
             journal_empty(&home)
                 && st.sessions.get(sid).is_some_and(|r| {
-                    r.task.as_ref().is_some_and(|t| t.phase == Phase::Published)
+                    r.task.is_none()
                         && r.published_at.is_some()
                         && r.pull.is_some()
                 })
@@ -441,6 +444,9 @@ pub(crate) async fn t706_journal_replay_idempotent(server: &Server) {
             ..SessionRecord::default()
         },
     );
+    // `reg` is the pure registered expectation (no bytes). B answers
+    // Absent, so the boot reconcile's row 20 voids it — the replay
+    // itself is still idempotent (no task/pull/duplicate row appears).
     state::commit(&home.sync_dir(), &st).unwrap();
     let before = read_state(&home);
 
@@ -466,17 +472,23 @@ pub(crate) async fn t706_journal_replay_idempotent(server: &Server) {
         before.sessions.get(dead),
         "tombstone replay must be a no-op"
     );
-    assert_eq!(
-        after.sessions.get(reg),
-        before.sessions.get(reg),
-        "register replay must be a no-op"
+    // `reg` is a registered-only expectation with no bytes; B answers
+    // Absent, so row 20 voids it (Reap) — the new semantics. The replay
+    // itself added nothing: no task, no pull, no duplicate row.
+    assert!(
+        after.sessions.get(reg).is_none(),
+        "row 20 voids a B-absent registered expectation; replay added nothing: {:?}",
+        after.sessions.get(reg)
     );
     // The tombstone's file-deletion backstop still fires on reconcile.
     write_reconcile_intent(&home);
     wait_for("tombstoned file re-deleted", Duration::from_secs(20), || {
         mirror_file(&home, dead).is_none()
     });
-    assert!(!api::store_exists(&server.base, None, dead).await.unwrap());
+    assert_eq!(
+        api::store_exists(&server.base, None, dead).await.unwrap(),
+        api::StoreProbe::Absent
+    );
     daemon.kill();
 }
 
@@ -630,12 +642,12 @@ pub(crate) async fn t710_first_pull_overwrite(server: &Server) {
     daemon.kill();
 }
 
-/// T-711: B deletes a session we mirror — `changes` 404 suspends the
-/// session for a human: the mirror file stays, the pull record stays,
-/// nothing is rebuilt or pushed back to B. The suspension evidence
-/// surface is the daemon's stderr (boot reconcile prints the row-18
-/// note); the in-memory overlay itself has no disk form.
-pub(crate) async fn t711_remote_delete_suspends(server: &Server) {
+/// T-711: B deletes a session we mirror — B is the source of truth, so
+/// the boot reconcile's row 18 Purge deletes the local mirror file AND
+/// the record. A later pull intent is consumed but finds no record to
+/// resurrect (stale book → Done); B stays empty and nothing is pushed
+/// back.
+pub(crate) async fn t711_remote_delete_purges(server: &Server) {
     let home = MirrorHome::new();
     let sid = "t711";
     let bytes = lines_bytes(&session_lines(sid, 2, None));
@@ -658,31 +670,32 @@ pub(crate) async fn t711_remote_delete_suspends(server: &Server) {
     assert!(api::store_delete(&server.base, None, sid).await.unwrap());
 
     // The next writer's boot reconcile classifies `pull ∧ B 404` → row
-    // 18 suspend (BLostRecovery) — logged on stderr — and queues the
-    // healing pull, which itself answers Missing → Pending.
+    // 18 Purge: file first, then the record. Both disappear.
     let mut d2 = spawn_daemon_up(&home, server, &[]);
     wait_for(
-        "row-18 suspension logged by boot reconcile",
+        "row-18 purge removed the mirror file",
         Duration::from_secs(30),
-        || home.log_text().contains(&format!("{sid}: suspended")),
+        || mirror_file(&home, sid).is_none(),
     );
-    // Suspended, not healed: local file intact, pull record intact, B
-    // still empty, nothing re-pushed.
-    assert_eq!(mirror_bytes(&home, sid).unwrap(), bytes);
-    let st = read_state(&home);
-    let rec = &st.sessions[sid];
-    assert!(rec.pull.is_some() && rec.deleted.is_none(), "record must survive suspension");
+    wait_state(
+        "row-18 purge removed the record",
+        &home,
+        Duration::from_secs(10),
+        |st| st.sessions.get(sid).is_none(),
+    );
 
-    // A fresh pull intent may land `pullPending`, but a suspended session
-    // never rebuilds: the 404 stays a `Pending` (intent conserved), the
-    // file keeps the last good bytes, and B is not recreated.
+    // A fresh pull intent is consumed but cannot rebuild: the record is
+    // gone, the stale book no-ops, B stays empty, no file reappears.
     write_pull_intent(&home, sid);
     wait_for("pull intent consumed", Duration::from_secs(20), || {
         journal_empty(&home)
     });
     std::thread::sleep(Duration::from_millis(800)); // observation window
-    assert_eq!(mirror_bytes(&home, sid).unwrap(), bytes);
-    assert!(!api::store_exists(&server.base, None, sid).await.unwrap());
+    assert!(mirror_file(&home, sid).is_none(), "no file resurrection");
+    assert_eq!(
+        api::store_exists(&server.base, None, sid).await.unwrap(),
+        api::StoreProbe::Absent
+    );
     d2.kill();
 }
 
@@ -716,8 +729,9 @@ pub(crate) async fn t712_tombstone_suppresses(server: &Server) {
         Duration::from_secs(20),
         |st| st.sessions.get(sid).is_some_and(|r| r.deleted.is_some()),
     );
-    assert!(
+    assert_eq!(
         api::store_exists(&server.base, None, sid).await.unwrap(),
+        api::StoreProbe::Present,
         "sess delete must not delete on B"
     );
 
@@ -738,7 +752,10 @@ pub(crate) async fn t712_tombstone_suppresses(server: &Server) {
     );
     let st = read_state(&home);
     assert!(st.sessions[sid].pull.is_none(), "no pull may land under a tombstone");
-    assert!(api::store_exists(&server.base, None, sid).await.unwrap());
+    assert_eq!(
+        api::store_exists(&server.base, None, sid).await.unwrap(),
+        api::StoreProbe::Present
+    );
     daemon.kill();
 }
 

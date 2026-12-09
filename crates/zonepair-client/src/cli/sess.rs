@@ -89,7 +89,15 @@ pub(crate) async fn sess_cli(args: &[String]) -> Result<()> {
 
     let out = match cli.op {
         SessOp::Exists { session } => {
-            json!({"exists": api::store_exists(&base, token.as_deref(), &session).await?})
+            // Indeterminate evidence is an error, never a silent `false`:
+            // a user reading `{"exists": false}` must be seeing proof.
+            match api::store_exists(&base, token.as_deref(), &session).await? {
+                api::store::StoreProbe::Present => json!({"exists": true}),
+                api::store::StoreProbe::Absent => json!({"exists": false}),
+                api::store::StoreProbe::Unknown => anyhow::bail!(
+                    "B existence probe indeterminate (no code:\"missing\" signature)"
+                ),
+            }
         }
         SessOp::Messages { session } => {
             let messages = api::store_messages(&base, token.as_deref(), &session).await?;
