@@ -38,6 +38,9 @@ pub struct AppState {
     pub log_dir: PathBuf,
     pub token: Option<String>,
     pub seq: Arc<AtomicU64>,
+    /// Live-claude registry the GC consults (RFC-0004-b-endpoints §12.4) — the
+    /// stdio handler registers every child here for its whole lifetime.
+    pub active: Arc<crate::active::ActiveSessions>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -53,6 +56,7 @@ pub fn router(state: AppState) -> Router {
             put(store::store_merge).route_layer(DefaultBodyLimit::max(MAX_STORE_WRITE_BODY)),
         )
         .route("/v1/store/sessions", get(store::store_list))
+        .route("/v1/store/manifest", get(store::store_manifest))
         .route("/v1/store/sessions/{id}/fork", post(store::store_fork))
         .route(
             "/v1/store/sessions/{id}/changes",

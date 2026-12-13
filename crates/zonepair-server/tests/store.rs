@@ -184,6 +184,10 @@ async fn list_returns_all_session_stems() {
     let (root, store) = store_at("list");
     write_session(&root, "b-second", 1);
     write_session(&root, "a-first", 1);
+    // RFC-0004 §12.2: list reads the manifest, never the tree — sessions
+    // written outside the server write paths surface once the periodic
+    // rebuild (or a freshness probe) has indexed them.
+    store.rebuild().await.unwrap();
     let sessions = store.list().await.unwrap();
     assert_eq!(sessions, vec!["a-first".to_string(), "b-second".to_string()]);
 }
@@ -535,6 +539,9 @@ async fn locate_duplicate_names_pick_newest_mtime() {
     assert_eq!(read_winner(&store), "MARKER_LIVE\n");
 
     // Equal mtimes: lexicographic path order is the deterministic tie-break.
+    // The winner is frozen in the manifest at scan time (RFC-0004 §12.2's
+    // O(1) locate); re-resolution on changed mtimes is scan-boundary work,
+    // which the periodic rebuild performs.
     let t = SystemTime::now() - Duration::from_secs(120);
     for p in [&stale, &live] {
         fs::OpenOptions::new()
@@ -544,6 +551,7 @@ async fn locate_duplicate_names_pick_newest_mtime() {
             .set_modified(t)
             .unwrap();
     }
+    store.rebuild().await.unwrap();
     assert_eq!(read_winner(&store), "MARKER_STALE\n");
 }
 

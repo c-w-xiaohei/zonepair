@@ -62,16 +62,12 @@ pub enum Intent {
     NoteRemoteDelete { sid: String, enqueued_at: String },
     /// Manual `sync` → one whole-mirror reconcile pass. Carries no record
     /// fields; the consumer flags it and reconciles before deleting.
-    /// `confirm_mass_delete` is the operator's explicit arming of the
-    /// mass-absent guard (`sync --confirm-delete`): the pass this intent
-    /// drives executes its death verdicts even when the guard trips.
     /// Idempotence/merge note: several reconcile records merging into one
-    /// pass means the pass covers every record — the consumer must
-    /// propagate the flag as a monotonic OR across the merged set.
-    Reconcile {
-        enqueued_at: String,
-        confirm_mass_delete: bool,
-    },
+    /// pass means the pass covers every record — the consumer deletes
+    /// them all after completion. The manifest positive criterion is the
+    /// pass's sole safety boundary (RFC-0003-zonepaird §13.2): there is
+    /// no operator arming flag anymore.
+    Reconcile { enqueued_at: String },
     /// `prune` — `mode: "stub" | "drop"`. Parsed; consumption is the
     /// materialize layer's execution (deferred per brief).
     Evict {
@@ -130,11 +126,6 @@ struct SidWire {
 struct ReconcileWire {
     scope: String,
     enqueued_at: String,
-    /// Optional, defaults false: a record written before the wire
-    /// amendment parses unarmed — the failure direction is safe (the
-    /// guard still withholds, never the reverse).
-    #[serde(default)]
-    confirm_mass_delete: bool,
 }
 
 #[derive(Deserialize)]
@@ -221,7 +212,6 @@ pub(crate) fn parse_intent(body: serde_json::Value) -> Result<Intent> {
             }
             Ok(Intent::Reconcile {
                 enqueued_at: w.enqueued_at,
-                confirm_mass_delete: w.confirm_mass_delete,
             })
         }
         "evict" => {
@@ -318,22 +308,10 @@ fn intent_to_json(intent: &Intent) -> String {
             "op": "note-remote-delete", "sid": sid,
             "enqueuedAt": enqueued_at,
         }),
-        Intent::Reconcile {
-            enqueued_at,
-            confirm_mass_delete,
-        } => {
-            // `confirmMassDelete` is written only when armed: absent on
-            // the wire IS false, so a bare sync's record stays byte-
-            // identical to the pre-amendment shape.
-            let mut v = json!({
-                "op": "reconcile", "scope": "all",
-                "enqueuedAt": enqueued_at,
-            });
-            if *confirm_mass_delete {
-                v["confirmMassDelete"] = serde_json::Value::Bool(true);
-            }
-            v
-        }
+        Intent::Reconcile { enqueued_at } => json!({
+            "op": "reconcile", "scope": "all",
+            "enqueuedAt": enqueued_at,
+        }),
         Intent::Evict {
             sid,
             mode,
@@ -913,7 +891,6 @@ mod tests {
             &journal,
             &Intent::Reconcile {
                 enqueued_at: "2026-11-18T03:00:00Z".into(),
-                confirm_mass_delete: false,
             },
         )
         .unwrap();
@@ -960,48 +937,27 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // confirmMassDelete wire: an armed reconcile record carries the key;
-    // a bare one omits it entirely (absent IS false — the pre-amendment
-    // shape). Unknown keys stay tolerated, and a pre-amendment record
-    // parses unarmed — the failure direction is the safe one.
+    // Reconcile wire shape: exactly {op,scope,enqueuedAt} — no mode
+    // keys; unknown keys stay tolerated (forward-compat).
     #[test]
-    fn reconcile_confirm_mass_delete_wire_roundtrip() {
-        let (mirror, _sync, journal) = setup("cmdelete");
-        let armed = Intent::Reconcile {
+    fn reconcile_wire_roundtrip() {
+        let (mirror, _sync, journal) = setup("recwire");
+        let intent = Intent::Reconcile {
             enqueued_at: "t".into(),
-            confirm_mass_delete: true,
         };
-        let bare = Intent::Reconcile {
-            enqueued_at: "t".into(),
-            confirm_mass_delete: false,
-        };
-        let pa = append(&journal, &armed).unwrap();
+        let path = append(&journal, &intent).unwrap();
         let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&pa).unwrap()).unwrap();
-        assert_eq!(body["confirmMassDelete"], serde_json::json!(true));
-        let parsed = parse_intent(body).unwrap();
-        assert_eq!(parsed, armed);
-        std::fs::remove_file(&pa).unwrap();
-
-        let pb = append(&journal, &bare).unwrap();
-        let body: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&pb).unwrap()).unwrap();
-        assert!(
-            body.get("confirmMassDelete").is_none(),
-            "bare sync never carries the key: {body}"
-        );
-        assert_eq!(parse_intent(body).unwrap(), bare);
-        // A pre-amendment record (no key at all) parses unarmed.
-        let legacy = parse_intent(
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            body,
             serde_json::json!({"op":"reconcile","scope":"all","enqueuedAt":"t"}),
-        )
-        .unwrap();
-        assert_eq!(legacy, bare);
+            "the reconcile wire is exactly the plain shape: {body}"
+        );
+        assert_eq!(parse_intent(body.clone()).unwrap(), intent);
         // Unknown keys remain tolerated.
-        assert!(parse_intent(
-            serde_json::json!({"op":"reconcile","scope":"all","enqueuedAt":"t","futureKey":1})
-        )
-        .is_ok());
+        let mut tolerant = body.clone();
+        tolerant["futureKey"] = serde_json::json!(1);
+        assert!(parse_intent(tolerant).is_ok());
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
@@ -1020,7 +976,6 @@ mod tests {
             &journal,
             &Intent::Reconcile {
                 enqueued_at: "t".into(),
-                confirm_mass_delete: false,
             },
         )
         .unwrap_err();

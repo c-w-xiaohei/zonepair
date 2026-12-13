@@ -36,7 +36,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,11 +111,17 @@ pub enum Work {
     /// One whole-mirror reconciliation pass. `names` are journal record
     /// files to delete after the pass completes (commit-then-execute-
     /// then-delete, mirroring §4.3-1's ordering for deferred records).
-    /// `armed` carries the intents' merged `confirmMassDelete` — the sole
-    /// mass-absent-guard bypass (RFC-0003-zonepaird §9.2): it propagates
-    /// monotone-or across every merge/forward point and dies with the
-    /// work when the pass completes (Done).
-    Reconcile { names: Vec<String>, armed: bool },
+    /// `manifest` fetches the bulk presence snapshot before the pass
+    /// (RFC-0003-zonepaird §13.1 — boot step 8, manual `sync`, and the
+    /// daily tick all use it); `cleanup_only` marks the daily death pass
+    /// (RFC-0002-a-state §11.2 — rows 11/18/20/27 only). Both flags merge
+    /// monotone-or across every merge/forward point: a merged pass must
+    /// do at least the work every merged intent asked for.
+    Reconcile {
+        names: Vec<String>,
+        manifest: bool,
+        cleanup_only: bool,
+    },
 }
 
 impl Work {
@@ -280,16 +286,13 @@ pub struct Pool {
     /// scheduling, retry and concurrency logic still runs for real.
     exec: Option<Box<ExecFn>>,
     /// Journal record names for reconcile intents that arrived while a
-    /// pass was already running — `finish` schedules them as one
-    /// follow-up pass so no intent is lost mid-scan.
-    reconcile_names: Mutex<Vec<String>>,
-    /// Monotone-or merge of the mid-pass arrivals' `armed` bits, paired
-    /// with `reconcile_names`: extracted together at pass completion so
-    /// the follow-up pass carries exactly the confirmations of the
-    /// intents that arrived during its predecessor — no cross-pass leak
-    /// (an armed intent reaching an unarmed pass in flight arms the
-    /// follow-up, never the pass already running).
-    reconcile_armed: AtomicBool,
+    /// pass was already running, plus the monotone-or merge of their
+    /// `(manifest, cleanup_only)` flags — `finish` schedules them as one
+    /// follow-up pass so no intent is lost mid-scan, and the follow-up
+    /// carries exactly the union of the modes the merged intents asked
+    /// for (a mid-pass arrival never retroactively widens the pass in
+    /// flight).
+    reconcile_stash: Mutex<(Vec<String>, bool, bool)>,
     /// Deferred journal record names already represented as work.
     /// Deferred records stay on disk until their commit lands
     /// (commit-then-delete, §4.3-4③), so every `drain_journal` re-reads
@@ -313,8 +316,7 @@ impl Pool {
             running_sids: Mutex::new(HashSet::new()),
             seq: AtomicU64::new(0),
             exec: None,
-            reconcile_names: Mutex::new(Vec::new()),
-            reconcile_armed: AtomicBool::new(false),
+            reconcile_stash: Mutex::new((Vec::new(), false, false)),
             deferred_names: Mutex::new(HashSet::new()),
         })
     }
@@ -348,42 +350,48 @@ impl Pool {
     /// The dedup is key-set indexed (`pending_keys`) rather than a scan
     /// — boot recovery enqueues thousands of records in one scan and a
     /// quadratic probe would tax the whole shape back into existence.
-    /// `armed` merges monotone-or everywhere a reconcile merges: a
-    /// confirmation never retracts, and dropping one silently would
-    /// deadlock a legitimate mass deletion behind the guard.
+    /// `(manifest, cleanup_only)` merge monotone-or everywhere a
+    /// reconcile merges: a merged intent's mode never retracts, and
+    /// dropping one silently would lose work the operator asked for.
     pub fn enqueue(&self, work: Work) {
         let key = work.key();
         let mut pending = self.pending.lock().unwrap();
         let mut keys = self.pending_keys.lock().unwrap();
-        if let Work::Reconcile { names, armed } = &work {
+        if let Work::Reconcile {
+            names,
+            manifest,
+            cleanup_only,
+        } = &work
+        {
+            let merge_into = |existing: &mut Vec<String>, em: &mut bool, ec: &mut bool| {
+                existing.extend(names.iter().cloned());
+                *em = *em || *manifest;
+                *ec = *ec || *cleanup_only;
+            };
             if keys.contains("reconcile") {
-                if let Some((_, Work::Reconcile { names: existing, armed: ea })) =
+                if let Some((_, Work::Reconcile { names: existing, manifest: em, cleanup_only: ec })) =
                     pending.iter_mut().find(|(_, w)| matches!(w, Work::Reconcile { .. }))
                 {
-                    existing.extend(names.iter().cloned());
-                    *ea = *ea || *armed;
+                    merge_into(existing, em, ec);
                     return;
                 }
             }
             if self.running.lock().unwrap().contains("reconcile") {
                 // A pass is scanning right now and cannot see this intent's
                 // commits — schedule a follow-up pass once it finishes.
-                // The armed bit rides beside the names monotone-or: the
+                // The flags ride beside the names monotone-or: the
                 // intent/pass correspondence is exact (this pass is NOT
-                // armed — it started without the confirmation).
-                self.reconcile_names
-                    .lock()
-                    .unwrap()
-                    .extend(names.iter().cloned());
-                if *armed {
-                    self.reconcile_armed.store(true, Ordering::Relaxed);
-                }
+                // widened — it started without this intent).
+                let mut stash = self.reconcile_stash.lock().unwrap();
+                let (names, em, ec) = &mut *stash;
+                merge_into(names, em, ec);
                 return;
             }
             if let Some(book) = self.books.lock().unwrap().map.get_mut("reconcile") {
-                if let Work::Reconcile { names: existing, armed: ea } = &mut book.work {
-                    existing.extend(names.iter().cloned());
-                    *ea = *ea || *armed;
+                if let Work::Reconcile { names: existing, manifest: em, cleanup_only: ec } =
+                    &mut book.work
+                {
+                    merge_into(existing, em, ec);
                     return;
                 }
             }
@@ -450,24 +458,15 @@ impl Pool {
             .cloned()
             .collect();
         drop(seen);
-        // `armed` is monotone-or of the freshly-consumed records'
-        // `confirmMassDelete` — multi-record merging IS one pass, and an
-        // explicit confirmation among them must survive the merge.
-        // Records already represented as work (filtered out of `fresh`)
-        // contributed their armed bit on first consumption; re-reading
-        // them must not re-arm.
-        let armed = report.consumed.iter().any(|entry| {
-            fresh.contains(&entry.name)
-                && matches!(
-                    &entry.intent,
-                    Some(Intent::Reconcile {
-                        confirm_mass_delete: true,
-                        ..
-                    })
-                )
-        });
         if !fresh.is_empty() {
-            self.enqueue(Work::Reconcile { names: fresh, armed });
+            // A manual `sync` intent drives a manifest-evidence full pass
+            // (RFC-0003-zonepaird §13.1) — the same shape boot step 8
+            // uses, never the retired per-sid probe.
+            self.enqueue(Work::Reconcile {
+                names: fresh,
+                manifest: true,
+                cleanup_only: false,
+            });
         }
         // The eventized candidate feed: `pullPending` and `task.validated`
         // have exactly one write point each — this very consumption path
@@ -683,7 +682,11 @@ impl Pool {
             Work::Materialize { name, intent } => {
                 run_materialize(&self.ctx, name, intent).await
             }
-            Work::Reconcile { armed, .. } => self.run_reconcile(*armed).await,
+            Work::Reconcile {
+                manifest,
+                cleanup_only,
+                ..
+            } => self.run_reconcile(*manifest, *cleanup_only).await,
         }
     }
 
@@ -693,12 +696,28 @@ impl Pool {
     /// clean) — a pull-degraded sid with a clean verdict stays overlaid
     /// until a fresh intent re-arms it, matching §6.3's "recovery's only
     /// path = a new intent". Produced work is enqueued; committed sids wake
-    /// waiters. `armed` is the work's merged `confirmMassDelete` — the
-    /// mass-absent guard's sole bypass, consumed by the guard inside the
-    /// pass (RFC-0003-zonepaird §9.2).
-    async fn run_reconcile(&self, armed: bool) -> TaskOutcome {
+    /// waiters. `manifest` fetches the bulk presence snapshot first —
+    /// a non-positive answer degrades the evidence to `Snapshot(None)`
+    /// (fail-closed: every death row sees Unknown and skips). A
+    /// `cleanup_only` pass produces no work and touches no suspension
+    /// state: it executes death rows only (RFC-0002-a-state §11.2).
+    async fn run_reconcile(&self, manifest: bool, cleanup_only: bool) -> TaskOutcome {
         let shared = self.ctx.shared.clone();
-        let probe = Arc::clone(&self.ctx.b_probe);
+        // The evidence fetch is async and rides no lock: the pass itself
+        // is synchronous CPU+fs work over the snapshot.
+        let set: Option<std::collections::HashSet<String>> = if manifest {
+            match self.ctx.fetch_manifest_set().await {
+                Ok(Some((set, _))) => Some(set),
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!("zonepaird: reconcile: manifest fetch failed: {e:#} — evidence unknown this pass");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let evidence = reconcile::BEevidence::Snapshot(set.as_ref());
         let prev: Vec<String> = {
             let s = shared.suspend.lock().unwrap();
             s.manual.iter().cloned().collect()
@@ -709,12 +728,12 @@ impl Pool {
             &shared.sync_dir,
             &mut store,
             PassKind::Steady,
-            probe.as_ref(),
+            &evidence,
             &|sid: &str| prev.iter().any(|s| s == sid),
-            armed,
+            cleanup_only,
         ) {
             Ok(report) => {
-                {
+                if !cleanup_only {
                     let mut s = shared.suspend.lock().unwrap();
                     s.manual = report.suspended.iter().cloned().collect();
                     for sid in &report.unsuspended {
@@ -770,19 +789,25 @@ impl Pool {
                     // completed, now its journal records may go. Names that
                     // arrived mid-pass schedule a follow-up pass — their
                     // records still exist and still need a pass over the
-                    // intents they committed. The mid-pass armed merge is
-                    // extracted atomically with the names: it arms the
-                    // follow-up exactly as far as the intents behind it
-                    // confirmed, and resets to false either way — a Done
-                    // pass's own armed bit dies with the work and never
-                    // leaks into the next pass.
+                    // intents they committed. The mid-pass mode-flag merge
+                    // is extracted atomically with the names: it widens
+                    // the follow-up exactly as far as the intents behind
+                    // it asked, and resets either way — a Done pass's own
+                    // mode dies with the work and never leaks into the
+                    // next pass.
                     let _ = delete_journal_records(&self.ctx.shared.journal_dir, names);
-                    let extra = std::mem::take(&mut *self.reconcile_names.lock().unwrap());
-                    let extra_armed = self.reconcile_armed.swap(false, Ordering::Relaxed);
-                    if !extra.is_empty() {
+                    let (extra, em, ec) =
+                        std::mem::take(&mut *self.reconcile_stash.lock().unwrap());
+                    // A NAME-LESS mid-pass arrival (the daily tick carries
+                    // no journal record names) still owes its pass: the
+                    // stash is empty-named but mode-flagged, and dropping
+                    // it would silently lose the daily cleanup whenever a
+                    // manual pass was in flight at tick time.
+                    if !extra.is_empty() || em || ec {
                         self.enqueue(Work::Reconcile {
                             names: extra,
-                            armed: extra_armed,
+                            manifest: em,
+                            cleanup_only: ec,
                         });
                     }
                 }
@@ -1054,7 +1079,6 @@ mod tests {
     use crate::sync::engine::testkit::*;
     use crate::sync::persist::journal;
     use crate::sync::persist::state::{self, Pull, SessionRecord};
-    use crate::sync::state_machine::BProbe;
 
     use crate::sync::persist::fs::testkit::write_file;
 
@@ -1163,7 +1187,11 @@ mod tests {
         }
         let pool = Pool::new(ExecCtx::new(shared.clone()));
         pool.drain_journal().unwrap();
-        pool.enqueue(Work::Reconcile { names: vec![], armed: false });
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            manifest: false,
+            cleanup_only: false,
+        });
         pool.enqueue(Work::Materialize {
             name: "1-1-1.json".into(),
             intent: Intent::Evict {
@@ -1363,7 +1391,6 @@ mod tests {
             &shared.journal_dir,
             &Intent::Reconcile {
                 enqueued_at: "t".into(),
-                confirm_mass_delete: false,
             },
         )
         .unwrap();
@@ -1392,7 +1419,8 @@ mod tests {
         pool.finish(
             &Work::Reconcile {
                 names: vec![name.clone()],
-                armed: false,
+                manifest: true,
+                cleanup_only: false,
             },
             TaskOutcome::Done,
         );
@@ -1411,7 +1439,11 @@ mod tests {
             sid: "s1".into(),
             force_reset: false,
         });
-        pool.enqueue(Work::Reconcile { names: vec![], armed: false });
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            manifest: false,
+            cleanup_only: false,
+        });
         // Rank order first: the background pull outranks reconcile.
         let first = pool.pick().unwrap();
         assert!(
@@ -1467,16 +1499,28 @@ mod tests {
                     );
                 })
                 .unwrap();
+            // B presence comes from the manifest: a scripted server
+            // answers the full presence set {"sessions":["s1"]} so s1
+            // reads Present — the row-17 local-loss suspension shape.
+            let script = vec![vec![Scripted::Reply(http_json(
+                200,
+                r#"{"version":1,"generatedAt":"t","sessions":["s1"]}"#,
+            ))]];
+            let (base, seen, server) = serve_script(script).await;
             let ctx = ExecCtx {
                 shared: shared.clone(),
-                base: None,
+                base: Some(base),
                 token: None,
-                b_probe: Arc::new(|_| BProbe::Present),
             };
             let pool = Pool::new(ctx);
             let outcome = pool
-                .run_one(&Work::Reconcile { names: vec![], armed: false })
+                .run_one(&Work::Reconcile {
+                    names: vec![],
+                    manifest: true,
+                    cleanup_only: false,
+                })
                 .await;
+            finish_server(server, &seen).await;
             assert_eq!(outcome, TaskOutcome::Done);
             assert!(pool.is_suspended("s1"), "ManualDecision must suspend s1");
             std::fs::remove_dir_all(&mirror).unwrap();
@@ -1866,38 +1910,42 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // armed merges monotone-or at the PENDING merge point: an unarmed
-    // pass pending, an armed record merging into it arms the merged
-    // pass — and the reverse order never disarms.
+    // `(manifest, cleanup_only)` merge monotone-or at the PENDING merge
+    // point: a cleanup flag merging into a pending full pass widens the
+    // merged pass — and the reverse order never unwidens. (The same
+    // monotone discipline the retired `armed` bit used, now on the pass
+    // mode flags: a merged intent's work is never silently dropped.)
     #[tokio::test]
-    async fn armed_merges_monotone_or_in_pending() {
-        let (mirror, shared) = setup("armed-pending");
+    async fn flags_merge_monotone_or_in_pending() {
+        let (mirror, shared) = setup("flags-pending");
         let pool = Pool::new(ExecCtx::new(shared.clone()));
-        // Unarmed first, armed merges in.
         pool.enqueue(Work::Reconcile {
             names: vec!["a.json".into()],
-            armed: false,
+            manifest: false,
+            cleanup_only: false,
         });
         pool.enqueue(Work::Reconcile {
             names: vec!["b.json".into()],
-            armed: true,
+            manifest: true,
+            cleanup_only: true,
         });
         assert_eq!(pool.pending.lock().unwrap().len(), 1, "reconcile merges, never duplicates");
         match &pool.pending.lock().unwrap()[0].1 {
-            Work::Reconcile { names, armed } => {
-                assert!(armed, "armed monotone-or survives the merge");
+            Work::Reconcile { names, manifest, cleanup_only } => {
+                assert!(*manifest && *cleanup_only, "monotone-or survives the merge");
                 assert_eq!(names.len(), 2);
             }
             w => panic!("{w:?}"),
         }
-        // The reverse direction: unarmed must NOT disarm an armed entry.
+        // The reverse direction: a narrower arrival must NOT shrink the merge.
         pool.enqueue(Work::Reconcile {
             names: vec!["c.json".into()],
-            armed: false,
+            manifest: false,
+            cleanup_only: false,
         });
         match &pool.pending.lock().unwrap()[0].1 {
-            Work::Reconcile { names, armed } => {
-                assert!(armed, "monotone-or — never retracts");
+            Work::Reconcile { names, manifest, cleanup_only } => {
+                assert!(*manifest && *cleanup_only, "monotone-or — never retracts");
                 assert_eq!(names.len(), 3);
             }
             w => panic!("{w:?}"),
@@ -1905,69 +1953,114 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // The mid-pass correspondence (RFC-0003-zonepaird §9.2): an armed
-    // intent arriving while an UNARMED pass runs does not retroactively
-    // arm the pass in flight — the follow-up carries the confirmation.
+    // The mid-pass correspondence: an intent arriving while a pass runs
+    // does not retroactively widen the pass in flight — the follow-up
+    // carries the merged flags.
     #[tokio::test]
-    async fn mid_pass_armed_arrival_arms_followup_not_current() {
-        let (mirror, shared) = setup("armed-midpass");
+    async fn mid_pass_arrival_widens_followup_not_current() {
+        let (mirror, shared) = setup("flags-midpass");
         let pool = Pool::new(ExecCtx::new(shared.clone()));
         pool.enqueue(Work::Reconcile {
             names: vec![],
-            armed: false,
+            manifest: false,
+            cleanup_only: false,
         });
-        let current = pool.pick().expect("unarmed pass picks");
+        let current = pool.pick().expect("pass picks");
         assert!(
-            matches!(current, Work::Reconcile { armed: false, .. }),
-            "the pass in flight is unarmed: {current:?}"
+            matches!(current, Work::Reconcile { manifest: false, cleanup_only: false, .. }),
+            "the pass in flight is narrow: {current:?}"
         );
-        // Mid-pass: an armed intent lands. "reconcile" is running, so the
-        // arrival stashes in reconcile_names (+ the armed side-channel).
+        // Mid-pass: a cleanup intent lands. "reconcile" is running, so
+        // the arrival stashes in reconcile_stash.
         pool.enqueue(Work::Reconcile {
             names: vec!["mid.json".into()],
-            armed: true,
+            manifest: true,
+            cleanup_only: true,
         });
         assert!(pool.pending.lock().unwrap().is_empty(), "mid-pass arrivals never queue behind the running pass");
-        // The pass in flight is untouched — its own work struct is what
-        // `run_one` saw, unarmed. finish() extracts the stash.
         pool.finish(&current, TaskOutcome::Done);
         let follow = pool.pick().expect("the follow-up pass");
         assert!(
-            matches!(follow, Work::Reconcile { armed: true, .. }),
-            "the confirmation arms exactly the follow-up: {follow:?}"
+            matches!(follow, Work::Reconcile { manifest: true, cleanup_only: true, .. }),
+            "the merged flags ride exactly the follow-up: {follow:?}"
         );
         pool.finish(&follow, TaskOutcome::Done);
         assert!(pool.pick().is_none(), "no further passes — the intent chain is complete");
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // Retry books clone the work verbatim: armed survives the cooling
-    // round (one confirmation covers the pass family the intent drives,
-    // until completion).
+    // The name-less mid-pass arrival: the daily tick carries no journal
+    // record names, so the stash is empty — but its mode flags are set,
+    // and the follow-up pass must still replay. Pre-fix the empty-name
+    // guard dropped the cleanup pass entirely whenever a manual pass was
+    // in flight at tick time.
     #[tokio::test]
-    async fn retry_book_preserves_armed() {
-        let (mirror, shared) = setup("armed-retry");
+    async fn nameless_midpass_cleanup_arrival_replays_after_finish() {
+        let (mirror, shared) = setup("flags-nameless");
+        let pool = Pool::new(ExecCtx::new(shared.clone()));
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            manifest: false,
+            cleanup_only: false,
+        });
+        let current = pool.pick().expect("the narrow pass picks");
+        assert!(
+            matches!(current, Work::Reconcile { manifest: false, cleanup_only: false, .. }),
+            "the pass in flight is narrow: {current:?}"
+        );
+        // Mid-pass: the name-less daily tick lands. "reconcile" is
+        // running, so it stashes — never queues behind the running key.
+        pool.enqueue(Work::Reconcile {
+            names: vec![],
+            manifest: true,
+            cleanup_only: true,
+        });
+        assert!(
+            pool.pending.lock().unwrap().is_empty(),
+            "mid-pass arrivals never queue behind the running pass"
+        );
+        pool.finish(&current, TaskOutcome::Done);
+        let follow = pool.pick().expect("the name-less follow-up must replay on its mode flags");
+        assert!(
+            matches!(follow, Work::Reconcile { manifest: true, cleanup_only: true, .. }),
+            "the daily cleanup rides the follow-up exactly: {follow:?}"
+        );
+        pool.finish(&follow, TaskOutcome::Done);
+        assert!(pool.pick().is_none(), "no further passes — the tick is fully consumed");
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // Retry books clone the work verbatim: the mode flags survive the
+    // cooling round (one intent covers the pass family it drives, until
+    // completion).
+    #[tokio::test]
+    async fn retry_book_preserves_mode_flags() {
+        let (mirror, shared) = setup("flags-retry");
         let pool = Pool::new(ExecCtx::new(shared.clone())).with_policy(fast_policy());
         let work = Work::Reconcile {
             names: vec!["r.json".into()],
-            armed: true,
+            manifest: true,
+            cleanup_only: true,
         };
         pool.finish(&work, TaskOutcome::Retry("transient".into()));
         {
             let books = pool.books.lock().unwrap();
             match &books.map["reconcile"].work {
-                Work::Reconcile { armed, .. } => assert!(armed, "the cooling book keeps the confirmation"),
+                Work::Reconcile { manifest, cleanup_only, .. } => {
+                    assert!(*manifest && *cleanup_only, "the cooling book keeps the mode flags")
+                }
                 w => panic!("{w:?}"),
             }
         }
-        // A mid-cooldown UNARMED arrival merges into the book without disarming.
+        // A mid-cooldown narrower arrival merges into the book without narrowing.
         pool.enqueue(Work::Reconcile {
             names: vec!["s.json".into()],
-            armed: false,
+            manifest: false,
+            cleanup_only: false,
         });
         match &pool.books.lock().unwrap().map["reconcile"].work {
-            Work::Reconcile { names, armed } => {
-                assert!(armed, "monotone-or in the book merge");
+            Work::Reconcile { names, manifest, cleanup_only } => {
+                assert!(*manifest && *cleanup_only, "monotone-or in the book merge");
                 assert_eq!(names.len(), 2, "names merge into the cooling book");
             }
             w => panic!("{w:?}"),
@@ -1975,87 +2068,59 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // Done is the confirmation's death: the armed bit never leaks into
-    // passes that follow the intent's lifecycle. After finish(Done) a
-    // fresh unarmed pass queues unarmed.
+    // Done is the mode's death: flags never leak into passes that
+    // follow the intent's lifecycle. After finish(Done) a fresh narrow
+    // pass queues narrow.
     #[tokio::test]
-    async fn armed_dies_with_the_completed_pass() {
-        let (mirror, shared) = setup("armed-done");
+    async fn mode_flags_die_with_the_completed_pass() {
+        let (mirror, shared) = setup("flags-done");
         let pool = Pool::new(ExecCtx::new(shared.clone()));
         pool.enqueue(Work::Reconcile {
             names: vec![],
-            armed: true,
+            manifest: true,
+            cleanup_only: true,
         });
         let pass = pool.pick().unwrap();
         pool.finish(&pass, TaskOutcome::Done);
-        // The Done pass stashed nothing; a brand-new unarmed intent is
-        // exactly what it says.
         pool.enqueue(Work::Reconcile {
             names: vec![],
-            armed: false,
+            manifest: false,
+            cleanup_only: false,
         });
         let next = pool.pick().unwrap();
         assert!(
-            matches!(next, Work::Reconcile { armed: false, .. }),
-            "a fresh pass carries no inherited confirmation: {next:?}"
+            matches!(next, Work::Reconcile { manifest: false, cleanup_only: false, .. }),
+            "a fresh pass carries no inherited mode: {next:?}"
         );
         pool.finish(&next, TaskOutcome::Done);
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // The journal-side merge (RFC-0003-zonepaird §4.1 armed merging):
-    // two reconcile records, one armed one unarmed, consumed in one
-    // drain merge into ONE work carrying armed=true.
+    // Multiple reconcile records in one drain merge into ONE pass
+    // carrying every record name (the merged pass deletes all of them on
+    // completion); manual sync intents drive a manifest-evidence full
+    // pass — never a cleanup pass.
     #[tokio::test]
-    async fn journal_merge_mixed_armed_records_arms_the_pass() {
-        let (mirror, shared) = setup("armed-journal");
-        journal::append(
-            &shared.journal_dir,
-            &Intent::Reconcile {
-                enqueued_at: "t".into(),
-                confirm_mass_delete: false,
-            },
-        )
-        .unwrap();
-        journal::append(
-            &shared.journal_dir,
-            &Intent::Reconcile {
-                enqueued_at: "t2".into(),
-                confirm_mass_delete: true,
-            },
-        )
-        .unwrap();
-        let pool = Pool::new(ExecCtx::new(shared.clone()));
-        let report = pool.drain_journal().unwrap();
-        assert_eq!(report.reconcile_records.len(), 2, "both records merge into one pass");
-        match &pool.pending.lock().unwrap()[0].1 {
-            Work::Reconcile { names, armed } => {
-                assert!(armed, "one confirmed record arms the merged pass");
-                assert_eq!(names.len(), 2, "both records delete after the pass");
-            }
-            w => panic!("{w:?}"),
-        }
-        std::fs::remove_dir_all(&mirror).unwrap();
-    }
-
-    // The control: two UNARMED records never arm anything.
-    #[tokio::test]
-    async fn journal_merge_unarmed_records_stay_unarmed() {
-        let (mirror, shared) = setup("unarmed-journal");
+    async fn journal_reconcile_records_merge_into_one_manifest_pass() {
+        let (mirror, shared) = setup("merge-journal");
         for t in ["t", "t2"] {
             journal::append(
                 &shared.journal_dir,
                 &Intent::Reconcile {
                     enqueued_at: t.into(),
-                    confirm_mass_delete: false,
                 },
             )
             .unwrap();
         }
         let pool = Pool::new(ExecCtx::new(shared.clone()));
-        pool.drain_journal().unwrap();
+        let report = pool.drain_journal().unwrap();
+        assert_eq!(report.reconcile_records.len(), 2, "both records merge into one pass");
         match &pool.pending.lock().unwrap()[0].1 {
-            Work::Reconcile { armed, .. } => assert!(!armed),
+            Work::Reconcile { names, manifest, cleanup_only } => {
+                assert!(*manifest, "a sync intent fetches manifest evidence");
+                assert!(!*cleanup_only, "a sync intent is a full pass, not the daily cleanup");
+                assert_eq!(names.len(), 2, "both records delete after the pass");
+            }
             w => panic!("{w:?}"),
         }
         std::fs::remove_dir_all(&mirror).unwrap();

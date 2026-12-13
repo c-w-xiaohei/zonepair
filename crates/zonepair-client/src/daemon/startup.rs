@@ -43,7 +43,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::sync::state_machine::BProbe;
 use crate::sync::persist::journal::{self};
 use crate::sync::engine::reconcile::{self, PassKind, ReconcileReport};
 use crate::sync::persist::state::{self, Corruption, Phase};
@@ -61,8 +60,8 @@ pub struct Booted {
     pub sync_dir: PathBuf,
     pub shared: Arc<Shared>,
     /// `Pool` owns the executor bundle (`ExecCtx`) — `boot`'s local
-    /// `ctx` is consumed by step 8 and step 7's sweep enqueue, nothing
-    /// downstream needs a second handle on it.
+    /// `ctx` is consumed by step 8 and step 7's recovery enqueues,
+    /// nothing downstream needs a second handle on it.
     pub pool: Arc<Pool>,
     pub report: StartupReport,
 }
@@ -109,14 +108,14 @@ pub enum BootBlocked {
 }
 
 /// The endpoint bundle `run()` supplies and tests stub out: wire base +
-/// token + the B-side existence probe (production = `store_exists` over
-/// HTTP, tests = a constant `Unknown`/`Present` map).
+/// token. B presence for reconcile comes from the bulk manifest fetched
+/// per pass (`ExecCtx::fetch_manifest_set`, RFC-0003-zonepaird §13.2);
+/// with no base configured every pass runs `Snapshot(None)` — Unknown
+/// everywhere, fail-closed by construction.
 #[derive(Clone, Default)]
 pub struct ExecParts {
     pub base: Option<Base>,
     pub token: Option<String>,
-    /// `file present on B?` — `Unknown` must be answered on probe failure.
-    pub b_probe: Option<Arc<dyn Fn(&str) -> BProbe + Send + Sync>>,
 }
 
 impl ExecParts {
@@ -125,9 +124,6 @@ impl ExecParts {
             shared,
             base: self.base,
             token: self.token,
-            b_probe: self
-                .b_probe
-                .unwrap_or_else(|| Arc::new(|_| BProbe::Unknown)),
         }
     }
 }
@@ -365,15 +361,50 @@ pub fn boot(
 /// One `reconcile::run` pass and the pool-side folding it produces —
 /// `suspend.manual` rebuilt, recovered sids' pull overlay lifted,
 /// produced work enqueued, committed sids woken. Sole caller: step 8's
-/// Startup pass — the steady sweep rides `Work::Reconcile` inside the
-/// pool instead (daemon/mod.rs).
+/// Startup pass — the daily cleanup rides `Work::Reconcile` inside the
+/// pool instead (daemon/mod.rs). The boot pass is a FULL pass (never
+/// cleanup-only) over fresh manifest evidence (RFC-0003-zonepaird
+/// §13.1): a non-positive fetch yields `Snapshot(None)` — every death
+/// row skips the round, fail-closed.
 fn run_reconcile_pass(
     ctx: &ExecCtx,
     pool: &Pool,
     kind: PassKind,
 ) -> Result<ReconcileReport> {
     let shared = &ctx.shared;
-    let probe = Arc::clone(&ctx.b_probe);
+    // Boot is synchronous; the manifest fetch is async. The fetch rides
+    // a throwaway current-thread runtime on a THROWAWAY THREAD — never
+    // `block_in_place` or a nested `block_on` on the caller's thread:
+    // boot is legitimately called from inside every runtime flavor
+    // (tokio tests, the daemon's own multi-thread runtime) as well as
+    // plain sync callers, and a nested runtime construction panics on
+    // all of them. One spawned thread per boot is the price of
+    // flavor-independence. Any failure — no runtime, no positive reply —
+    // yields `Snapshot(None)`: fail-closed, no death verdicts.
+    let set: Option<std::collections::HashSet<String>> = if ctx.base.is_some() {
+        let fetcher = ctx.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            match rt.block_on(fetcher.fetch_manifest_set()) {
+                Ok(v) => v.map(|(set, _)| set),
+                Err(e) => {
+                    eprintln!(
+                        "zonepaird: boot: manifest fetch failed: {e:#} — evidence unknown this pass"
+                    );
+                    None
+                }
+            }
+        })
+        .join()
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let evidence = reconcile::BEevidence::Snapshot(set.as_ref());
     let prev: Vec<String> = shared
         .suspend
         .lock()
@@ -383,16 +414,12 @@ fn run_reconcile_pass(
         .cloned()
         .collect();
     let mut store = shared.clone();
-    // The boot pass is NEVER armed: confirmations live on journal
-    // intents, and the boot pass answers to no intent — it is boot's
-    // own scan. `armed: false` keeps the mass-absent guard fully armed
-    // against it (a wrong-root boot must not massacre the mirror).
     let report = reconcile::run(
         &shared.mirror,
         &shared.sync_dir,
         &mut store,
         kind,
-        probe.as_ref(),
+        &evidence,
         &|sid: &str| prev.iter().any(|s| s == sid),
         false,
     )?;
@@ -504,11 +531,10 @@ mod tests {
         crate::sync::persist::fs::testkit::tmp("startup", name)
     }
 
-    fn unknown_b_probe() -> ExecParts {
-        ExecParts {
-            b_probe: Some(Arc::new(|_| BProbe::Unknown)),
-            ..Default::default()
-        }
+    fn offline_parts() -> ExecParts {
+        // No base — every boot pass runs Snapshot(None), the same
+        // fail-closed answer the retired Unknown probe gave.
+        ExecParts::default()
     }
 
     fn write_file(mirror: &Path, rel: &str, bytes: &[u8]) {
@@ -520,10 +546,10 @@ mod tests {
     #[test]
     fn t630_held_lock_blocks_second_boot() {
         let mirror = tmp("t630-boot");
-        let first = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let first = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         // `.sync/` + owner.lock materialized at step 1.
         assert!(first.sync_dir.join("owner.lock").exists());
-        let second = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap();
+        let second = boot(&mirror, offline_parts(), Duration::ZERO).unwrap();
         assert!(
             matches!(second, Err(BootBlocked::AlreadyOwned)),
             "held lock must block the second boot — self-convergence"
@@ -551,7 +577,7 @@ mod tests {
             log.metadata().unwrap().ino()
         };
 
-        let first = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let first = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             std::fs::read(&rotated).unwrap().len() as u64,
             owner::STDERR_LOG_MAX_BYTES + 1,
@@ -577,7 +603,7 @@ mod tests {
         // leaves it byte-identical — a loser's rotation would be the
         // original Finding-1 shape wearing a new coat.
         std::fs::write(&log, vec![b'y'; (owner::STDERR_LOG_MAX_BYTES + 1) as usize]).unwrap();
-        let second = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap();
+        let second = boot(&mirror, offline_parts(), Duration::ZERO).unwrap();
         assert!(matches!(second, Err(BootBlocked::AlreadyOwned)));
         assert_eq!(
             log.metadata().unwrap().len(),
@@ -626,7 +652,7 @@ mod tests {
         )
         .unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         let c = &booted.report.cleanup;
         assert_eq!(c.zp_removed, 2);
         assert_eq!(c.sync_tmp_removed, 1);
@@ -650,7 +676,7 @@ mod tests {
     fn t632_load_paths_missing_v2_corrupt() {
         // Missing → empty table.
         let mirror = tmp("t632a");
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert!(booted.report.corruption.is_none());
         assert!(booted.shared.with_state(|st| st.sessions.is_empty()));
         drop(booted);
@@ -668,7 +694,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert!(booted.report.corruption.is_none());
         let rec = booted.shared.with_state(|st| st.sessions["s1"].clone());
         assert_eq!(rec.materialization(), state::Materialized::Full);
@@ -678,7 +704,7 @@ mod tests {
         let mirror = tmp("t632c");
         let sync = state::ensure_sync_dir(&mirror).unwrap();
         std::fs::write(sync.join("state.json"), b"{not json").unwrap();
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         let c = booted.report.corruption.expect("corruption latches");
         assert!(c.quarantined.exists());
         assert!(!sync.join("state.json").exists());
@@ -713,7 +739,7 @@ mod tests {
             },
         )
         .unwrap();
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         // Replay landed: task row committed as validated.
         let task = booted
             .shared
@@ -783,7 +809,7 @@ mod tests {
         );
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             booted.report.recovered, 3,
             "arm (a) validated + arm (b) steady pull + arm (c') pullPending"
@@ -819,7 +845,7 @@ mod tests {
         );
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             booted.report.recovered, 1,
             "exactly arm (c') fires — the pending's boot channel"
@@ -869,7 +895,7 @@ mod tests {
         );
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             booted.report.recovered, 1,
             "the steady pull resumes from its cursor (RFC §9.1-7)"
@@ -924,7 +950,7 @@ mod tests {
         );
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             booted.report.recovered, 1,
             "steady pulls (unchanged evidence) enqueue nothing; only the pullPending recovers"
@@ -981,7 +1007,7 @@ mod tests {
         )
         .unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert!(
             booted.shared.with_state(|st| st.sessions["s1"].deleted.is_some()),
             "the replayed tombstone lands before step 7"
@@ -991,6 +1017,77 @@ mod tests {
             "a tombstoned record must never yield boot work"
         );
         drop(booted);
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // Boot step 8 rides the bulk manifest (RFC-0003-zonepaird §13.1):
+    // a scripted B answers the full presence set, and the startup pass's
+    // death rows execute against it — a B-absent `pull` victim is purged
+    // at boot, a B-present one is not. `Snapshot(None)` (offline_parts,
+    // covered by every other boot test) proves the fail-closed twin:
+    // no evidence, no death verdicts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_step8_uses_manifest_snapshot() {
+        use crate::sync::engine::testkit::{finish_server, http_json, serve_script, Scripted};
+        // Presence set: only "alive". The boot manifest fetch goes out
+        // with no `since` (no sidecar yet) — one full reply.
+        let script = vec![vec![Scripted::Reply(http_json(
+            200,
+            r#"{"version":9,"generatedAt":"t","sessions":["alive"]}"#,
+        ))]];
+        let (base, seen, server) = serve_script(script).await;
+        let mirror = tmp("boot-manifest");
+        let sync = state::ensure_sync_dir(&mirror).unwrap();
+        write_file(&mirror, "projects/lab/dead.jsonl", b"{\"a\":1}\n");
+        write_file(&mirror, "projects/lab/alive.jsonl", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        for sid in ["dead", "alive"] {
+            st.sessions.insert(
+                sid.into(),
+                SessionRecord {
+                    pull: Some(Pull {
+                        cursor: "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                        file: format!("projects/lab/{sid}.jsonl"),
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+        state::commit(&sync, &st).unwrap();
+
+        let parts = ExecParts {
+            base: Some(base),
+            token: None,
+        };
+        let mirror2 = mirror.clone();
+        let booted = tokio::task::spawn_blocking(move || {
+            boot(&mirror2, parts, Duration::ZERO).unwrap().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            !mirror.join("projects/lab/dead.jsonl").exists(),
+            "manifest-absent victim purged at boot"
+        );
+        assert!(
+            booted.shared.with_state(|st| !st.sessions.contains_key("dead")),
+            "the record dies with the file"
+        );
+        assert!(
+            mirror.join("projects/lab/alive.jsonl").exists(),
+            "manifest-present mirror survives"
+        );
+        assert!(booted.shared.with_state(|st| st.sessions.contains_key("alive")));
+        // The fetch hit the manifest endpoint, and the sidecar cached v9.
+        assert!(
+            seen.lock().unwrap().iter().any(|r| r.request_line.starts_with("GET /v1/store/manifest")),
+            "boot evidence comes from the manifest endpoint"
+        );
+        let sidecar = crate::sync::persist::manifest::load(&booted.sync_dir)
+            .expect("the full answer cached the version");
+        assert_eq!(sidecar.version, 9);
+        drop(booted);
+        finish_server(server, &seen).await;
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
@@ -1015,7 +1112,7 @@ mod tests {
         st.sessions.insert("s7".into(), rec);
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert!(
             !mirror.join("projects/lab/s7.jsonl").exists(),
             "tombstoned file re-deleted at startup"
@@ -1050,7 +1147,7 @@ mod tests {
         );
         state::commit(&sync, &st).unwrap();
 
-        let booted = boot(&mirror, unknown_b_probe(), Duration::ZERO).unwrap().unwrap();
+        let booted = boot(&mirror, offline_parts(), Duration::ZERO).unwrap().unwrap();
         assert_eq!(
             std::fs::metadata(mirror.join("projects/lab/s1.jsonl"))
                 .unwrap()

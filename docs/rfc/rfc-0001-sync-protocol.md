@@ -4,6 +4,7 @@
 |---|---|
 | Status | Final |
 | Date | 2026-11-17 |
+| Amended | 2026-12-13 — manifest presence, daily convergence, pull-404 split (§12) |
 | Scope | zonepair, session file sync between machine A (the opencode harness side) and machine B (the real claude side) |
 | Depends on | None |
 | Depended on by | RFC 0002, RFC 0003, RFC 0004 |
@@ -352,6 +353,36 @@ What the protocol explicitly does not do — all declared boundaries, not defect
 - **Auxiliary assets** (contents of the `<sid>/` directory) are outside sync scope.
 - **Security surface**: the two routes inherit the Bearer middleware on the Router, adding no new auth surface; cursors are unsigned (the consequence of corruption is only reset; there is no security need); publish's atomic write + 409 refusal to silently overwrite prevents content gluing across writers.
 
-## 12. Provenance
+## 12. Amendment 2026-12-13 — manifest presence, daily convergence, pull-404 split
+
+This amendment supersedes the per-session sweep assumptions in §8/§9/§11 and adds the bulk presence channel. The rules below are normative.
+
+### 12.1 Bulk presence manifest
+
+`GET /v1/store/manifest?since=<version>` is the primary presence channel for A's daily convergence; `GET /v1/store/sessions/{id}` remains the targeted probe for `doctor`/`sess` and journal read-ins.
+
+- Full: `200 {"version":<u64>,"generatedAt":<RFC3339>,"sessions":[<sid>...]}`.
+- Delta: `200 {"version":<u64>,"added":[<sid>...],"removed":[<sid>...]}` when `since` is within the retained delta window; `{"version":...,"unchanged":true}` when `since` equals the current version.
+- `since` unknown or older than the retained window → full.
+- Positive criterion: only the exact JSON shapes above, with every element a string, are a presence snapshot. Any other status, non-JSON body, missing/wrong-typed key, or non-string element is `Unknown`; no deletion verdict may run on it.
+- Old B without this route: A falls back to `GET /v1/store/sessions` (list) as a full snapshot; no version/delta.
+
+### 12.2 Pull-404 split
+
+`changes` answering `404 + JSON + code=="missing"` is `ChangesReply::Missing` (§8). The pull executor MUST distinguish:
+
+- a steady `pull` mirror record (no `task`, no `registered`) → immediate Purge (file-first + record), i.e. row 18 at the pull path; no `Pending` retry;
+- a `task{validated}` or `registered` expectation whose B product has not appeared → `Pending`; the daily cleanup's row 20/27 is the bound;
+- every other 404 shape → `Unsupported`; never delete.
+
+### 12.3 Sweep retirement
+
+The 60-second full-store sweep is retired. The active set (~2s `changes`) handles active sessions; the daily manifest sync handles idle sessions. The mass-absent guard and its armed/`confirmMassDelete` machinery are retired with the sweep; the manifest positive criterion and the server's strict `scan` are the remaining safety boundary.
+
+### 12.4 Version compatibility
+
+The manifest endpoint is additive; old clients ignore it. New clients against an old B use the list fallback. The `exists` 404 `code:"missing"` contract is unchanged. A 404 without the typed code remains `Unsupported`/`Unknown`, never Absent.
+
+## 13. Provenance
 
 This RFC converged from the design loop under `tmp/designs/`: eight audits (`tmp/audits/`), forty-six rulings and nineteen mediations (`tmp/designs/rulings/`), and three rounds of revision and review of three process specs (`tmp/designs/specs/`, `tmp/designs/reviews/`). The body does not cite numbers one by one; to trace a rule's origin, consult those archives.

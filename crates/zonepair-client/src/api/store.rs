@@ -39,6 +39,166 @@ pub async fn store_list(base: &Base, token: Option<&str>) -> Result<Vec<String>>
         .collect())
 }
 
+// ---------------------------------------------------------------- manifest ---
+
+/// What one `GET /v1/store/manifest` round trip established
+/// (RFC-0001-sync-protocol §12.1) — the bulk presence channel for the
+/// daily convergence. The positive criterion is verbatim: only the exact
+/// JSON shapes below, with every element a string, are presence evidence.
+/// `Unknown` is the answer for everything else — wrong status, non-JSON
+/// body, missing or mistyped key, non-string element — because a shape-
+/// drifting server must never read as proof of presence or absence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestReply {
+    /// `{"version":N,"generatedAt":<ts>,"sessions":[...]}` — the full
+    /// presence set. `version`/`generated_at` are `None` when the reply
+    /// came from the old-B `GET /v1/store/sessions` list fallback (an
+    /// un-upgraded server carries no manifest versioning at all).
+    Full {
+        version: Option<u64>,
+        generated_at: Option<String>,
+        sessions: Vec<String>,
+    },
+    /// `{"version":N,"added":[...],"removed":[...]}` — the delta against
+    /// a `since` inside the server's retention window.
+    Delta {
+        version: u64,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    /// `{"version":N,"unchanged":true}` — `since` equals the current
+    /// version: nothing moved.
+    Unchanged { version: u64 },
+    /// Any non-positive shape — wrong status, non-JSON body, malformed
+    /// key or element. NEVER presence evidence; no deletion verdict may
+    /// run on it.
+    Unknown,
+}
+
+/// Parse the `{"sessions":[...]}` list body under the same positive
+/// criterion as the manifest: every element must be a string, anything
+/// else is not a presence snapshot. Used for the old-B fallback — a
+/// malformed list is `Unknown` there, never an empty presence set.
+fn parse_string_array(v: &serde_json::Value, key: &str) -> Option<Vec<String>> {
+    let arr = v.get(key)?.as_array()?;
+    arr.iter().map(|e| e.as_str().map(str::to_string)).collect()
+}
+
+/// `GET /v1/store/manifest[?since=<version>]` with the old-B fallback
+/// (RFC-0001-sync-protocol §12.1/§12.4):
+///
+/// - a positive manifest answer (full/delta/unchanged) passes through;
+/// - ANY non-positive manifest answer — the primary case being a 404 on
+///   a pre-manifest B, but also a shape-drifting 200, a non-JSON error
+///   page, any other status, or an exhausted 5xx transport budget —
+///   falls back to `GET /v1/store/sessions`, whose positive
+///   `{"sessions":[...]}` body is a full snapshot with no version/delta;
+/// - when the fallback itself cannot establish presence either
+///   (transport error, off-shape body) the answer is `Unknown` — "no
+///   evidence this round", never a presence snapshot.
+///
+/// The fallback deliberately serves every non-positive outcome, not
+/// just the un-upgraded-server case: the list endpoint is a strictly
+/// older, strictly simpler presence channel, so riding it after a
+/// failed manifest never invents evidence — and the positive criterion
+/// on BOTH hops is what keeps a failing B from ever reading as a
+/// presence snapshot. A malformed 200 inside the retry loop is a
+/// definitive shape answer (§12.1's positive criterion), never a retry.
+pub async fn store_manifest(
+    base: &Base,
+    token: Option<&str>,
+    since: Option<u64>,
+) -> Result<ManifestReply> {
+    let mut url = reqwest::Url::parse("zp://sync").expect("constant scheme+host parses");
+    url.set_path("/v1/store/manifest");
+    if let Some(v) = since {
+        url.query_pairs_mut().append_pair("since", &v.to_string());
+    }
+    let path = url
+        .query()
+        .map_or_else(|| url.path().to_string(), |q| format!("{}?{q}", url.path()));
+    let (_status, probe) = with_retry(|| async {
+        let (status, _headers, body) =
+            request_raw(&HTTP_CLIENT, base, Method::GET, &path, None, token).await?;
+        // 5xx rides the retry budget through `with_retry`'s status rule;
+        // an exhausted budget yields a non-positive 5xx answer — Unknown,
+        // not a presence snapshot, exactly as the positive criterion wants.
+        Ok((status, classify_manifest_body(status, &body)))
+    })
+    .await?;
+    if probe != ManifestReply::Unknown {
+        return Ok(probe);
+    }
+    // Old-B fallback: the list endpoint is the pre-manifest presence
+    // channel — but ONLY a positive list shape counts. A list-shaped
+    // 404/error page is still `Unknown`, never a presence snapshot.
+    let path = "/v1/store/sessions";
+    let (_status, probe) = with_retry(|| async {
+        let (status, _headers, body) =
+            request_raw(&HTTP_CLIENT, base, Method::GET, path, None, token).await?;
+        let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        let probe = if (200..300).contains(&status) {
+            match parsed.as_ref().and_then(|v| parse_string_array(v, "sessions")) {
+                Some(sessions) => ManifestReply::Full {
+                    version: None,
+                    generated_at: None,
+                    sessions,
+                },
+                None => ManifestReply::Unknown,
+            }
+        } else {
+            ManifestReply::Unknown
+        };
+        Ok((status, probe))
+    })
+    .await?;
+    Ok(probe)
+}
+
+/// The §12.1 positive criterion, pure: exact shapes only. `version` is
+/// the one key all three shapes share — a wrong-typed `version` voids
+/// the whole reply even when the set keys would parse.
+fn classify_manifest_body(status: u16, body: &[u8]) -> ManifestReply {
+    if !(200..300).contains(&status) {
+        return ManifestReply::Unknown;
+    }
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return ManifestReply::Unknown;
+    };
+    let Some(version) = v.get("version").and_then(serde_json::Value::as_u64) else {
+        return ManifestReply::Unknown;
+    };
+    if v.get("unchanged").and_then(serde_json::Value::as_bool) == Some(true) {
+        return ManifestReply::Unchanged { version };
+    }
+    if let (Some(added), Some(removed)) = (
+        parse_string_array(&v, "added"),
+        parse_string_array(&v, "removed"),
+    ) {
+        // A full reply also carries `sessions` — that key wins; delta
+        // requires both arrays AND no sessions key, so a superset body
+        // cannot silently parse as the cheaper shape.
+        if v.get("sessions").is_none() {
+            return ManifestReply::Delta {
+                version,
+                added,
+                removed,
+            };
+        }
+    }
+    match (
+        parse_string_array(&v, "sessions"),
+        v.get("generatedAt").and_then(serde_json::Value::as_str),
+    ) {
+        (Some(sessions), Some(generated_at)) => ManifestReply::Full {
+            version: Some(version),
+            generated_at: Some(generated_at.to_string()),
+            sessions,
+        },
+        _ => ManifestReply::Unknown,
+    }
+}
+
 /// What the B-side existence probe established — the three-valued answer
 /// RFC-0001 §8's positive-match rule demands for a verdict that arms
 /// deletion: `Absent` only on the `code: "missing"` signature, `Present`
@@ -237,5 +397,176 @@ mod tests {
             assert_eq!(probe, StoreProbe::Unknown, "{name}");
             finish_server(server, &seen).await;
         }
+    }
+
+    // -- manifest (RFC-0001-sync-protocol §12.1) ---------------------------
+
+    // The three positive shapes: full carries the presence set with its
+    // version stamp, delta the added/removed pair, unchanged the bare
+    // version — and `since` rides the query string.
+    #[tokio::test]
+    async fn store_manifest_positive_shapes() {
+        for (name, body, since, expected) in [
+            (
+                "full",
+                r#"{"version":42,"generatedAt":"2026-12-13T00:00:00Z","sessions":["s1","s2"]}"#,
+                None,
+                ManifestReply::Full {
+                    version: Some(42),
+                    generated_at: Some("2026-12-13T00:00:00Z".into()),
+                    sessions: vec!["s1".into(), "s2".into()],
+                },
+            ),
+            (
+                "delta",
+                r#"{"version":43,"added":["s3"],"removed":["s1"]}"#,
+                Some(42),
+                ManifestReply::Delta {
+                    version: 43,
+                    added: vec!["s3".into()],
+                    removed: vec!["s1".into()],
+                },
+            ),
+            (
+                "unchanged",
+                r#"{"version":42,"unchanged":true}"#,
+                Some(42),
+                ManifestReply::Unchanged { version: 42 },
+            ),
+        ] {
+            let script = vec![vec![Scripted::Reply(http_json(200, body))]];
+            let (base, seen, server) = serve_script(script).await;
+            let reply = run(&seen, store_manifest(&base, None, since)).await;
+            assert_eq!(reply, expected, "{name}");
+            let line = &seen.lock().unwrap()[0].request_line;
+            assert!(
+                line.starts_with("GET /v1/store/manifest"),
+                "the manifest endpoint: {line}"
+            );
+            match since {
+                Some(v) => assert!(line.contains(&format!("since={v}")), "{line}"),
+                None => assert!(!line.contains("since="), "{line}"),
+            }
+            finish_server(server, &seen).await;
+        }
+    }
+
+    // The positive criterion matrix: every malformed shape is Unknown —
+    // and Unknown falls back to the list endpoint (the old-B channel),
+    // which here answers positively so the matrix also pins the fallback.
+    #[tokio::test]
+    async fn store_manifest_non_positive_shapes_are_unknown() {
+        for (name, status, body) in [
+            ("missing generatedAt", 200, r#"{"version":1,"sessions":["s1"]}"#),
+            ("wrong-typed version", 200, r#"{"version":"1","generatedAt":"t","sessions":["s1"]}"#),
+            ("non-string element", 200, r#"{"version":1,"generatedAt":"t","sessions":["s1",2]}"#),
+            ("sessions not an array", 200, r#"{"version":1,"generatedAt":"t","sessions":{}}"#),
+            ("delta missing removed", 200, r#"{"version":1,"added":["s1"]}"#),
+            ("delta non-string element", 200, r#"{"version":1,"added":[2],"removed":[]}"#),
+            ("unchanged wrong-typed version", 200, r#"{"version":"x","unchanged":true}"#),
+        ] {
+            let script = vec![
+                vec![Scripted::Reply(http_json(status, body))],
+                vec![Scripted::Reply(http_json(200, r#"{"sessions":["x","y"]}"#))],
+            ];
+            let (base, seen, server) = serve_script(script).await;
+            let reply = run(&seen, store_manifest(&base, None, None)).await;
+            assert_eq!(
+                reply,
+                ManifestReply::Full {
+                    version: None,
+                    generated_at: None,
+                    sessions: vec!["x".into(), "y".into()],
+                },
+                "{name}: malformed manifest must never be presence evidence — the list fallback serves instead"
+            );
+            assert_eq!(seen.lock().unwrap().len(), 2, "{name}: fallback fetched");
+            finish_server(server, &seen).await;
+        }
+    }
+
+    // Non-JSON and non-200 manifest answers are non-positive too — the
+    // html error page must not read as a presence snapshot.
+    #[tokio::test]
+    async fn store_manifest_html_body_is_non_positive() {
+        let body = "<html><body>error</body></html>";
+        let reply = format!(
+            "HTTP/1.1 200 Z\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .into_bytes();
+        let script = vec![
+            vec![Scripted::Reply(reply)],
+            vec![Scripted::Reply(http_json(200, r#"{"sessions":["x"]}"#))],
+        ];
+        let (base, seen, server) = serve_script(script).await;
+        let probe = run(&seen, store_manifest(&base, None, None)).await;
+        assert!(matches!(probe, ManifestReply::Full { version: None, .. }));
+        finish_server(server, &seen).await;
+    }
+
+    // Old B: the manifest route does not exist (404). The fallback hits
+    // `/v1/store/sessions` and treats its positive body as a full
+    // snapshot WITHOUT version — no delta semantics ever ride a list.
+    #[tokio::test]
+    async fn store_manifest_404_falls_back_to_list() {
+        let script = vec![
+            vec![Scripted::Reply(http_json(
+                404,
+                &serde_json::json!({"ok": false, "error": "not found", "code": "missing"}).to_string(),
+            ))],
+            vec![Scripted::Reply(http_json(200, r#"{"sessions":["a","b"]}"#))],
+        ];
+        let (base, seen, server) = serve_script(script).await;
+        let reply = run(&seen, store_manifest(&base, None, Some(7))).await;
+        assert_eq!(
+            reply,
+            ManifestReply::Full {
+                version: None,
+                generated_at: None,
+                sessions: vec!["a".into(), "b".into()],
+            }
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert!(seen[0].request_line.contains("/v1/store/manifest?since=7"));
+            assert_eq!(seen[1].request_line, "GET /v1/store/sessions HTTP/1.1");
+        }
+        finish_server(server, &seen).await;
+    }
+
+    // Double failure: both the manifest and the list answer non-positive
+    // — nothing is presence evidence, so the answer is Unknown and no
+    // deletion verdict may ever run on it.
+    #[tokio::test]
+    async fn store_manifest_double_failure_is_unknown() {
+        let script = vec![
+            vec![Scripted::Reply(http_json(404, r#"{"code":"missing"}"#))],
+            vec![Scripted::Reply(http_json(200, r#"{"sessions":["x",3]}"#))],
+        ];
+        let (base, seen, server) = serve_script(script).await;
+        let reply = run(&seen, store_manifest(&base, None, None)).await;
+        assert_eq!(reply, ManifestReply::Unknown);
+        finish_server(server, &seen).await;
+    }
+
+    // A 5xx on the manifest rides the transport retry budget (never
+    // silently a presence snapshot), and an exhausted budget falls back
+    // to the list — still Unknown if the list fails too.
+    #[tokio::test]
+    async fn store_manifest_5xx_retries_then_unknown() {
+        let script = vec![
+            vec![Scripted::Reply(http_json(500, r#"{"ok":false,"error":"io"}"#))],
+            vec![Scripted::Reply(http_json(500, r#"{"ok":false,"error":"io"}"#))],
+            vec![Scripted::Reply(http_json(500, r#"{"ok":false,"error":"io"}"#))],
+            // The fallback list answers positively — the retry budget
+            // having burned out on the manifest must not poison it.
+            vec![Scripted::Reply(http_json(200, r#"{"sessions":["z"]}"#))],
+        ];
+        let (base, seen, server) = serve_script(script).await;
+        let reply = run(&seen, store_manifest(&base, None, None)).await;
+        assert!(matches!(reply, ManifestReply::Full { version: None, .. }));
+        assert_eq!(seen.lock().unwrap().len(), 4, "3 manifest attempts + 1 list");
+        finish_server(server, &seen).await;
     }
 }

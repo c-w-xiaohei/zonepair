@@ -112,3 +112,35 @@ and `CLAUDE_CONFIG_DIR` live there)
 A driver mode that demonstrates a production question in miniature (e.g.
 `--mcp` proved A-side tool execution) without implying the production shape.
 _Avoid_: demo, experiment (they don't name the proven property)
+
+**manifest**:
+B's sid→path index plus its presence snapshot (full/delta/unchanged),
+persisted as a rebuildable cache at `<store>/.zonepair/manifest.json`; A
+consumes it once a day for convergence.
+_Avoid_: cache (it is one — but the index role is the point), session list
+
+**presence snapshot**:
+A positive manifest answer — one of the three exact JSON shapes. `Unknown`
+is never an empty set and never authorizes a deletion.
+_Avoid_: session list, exists probe (those are the per-sid/fallback paths)
+
+**idle** (for GC):
+`max(<sid>.jsonl mtime, <sid>/ dir mtime)`; a session idle longer than
+`--gc-idle` (default 72h) is collectable.
+_Avoid_: last-active, stale
+
+**GC**:
+B's daily deletion of idle sessions — `<sid>.jsonl` plus its `<sid>/`
+directory — skipping sids in `ActiveSessions`. No dry-run.
+_Avoid_: prune, cleanup (cleanup-only is A's mode), vacuum
+
+**cleanup-only**:
+A's daily reconcile mode: only the purge/reap rows run (11/18/20/27); no
+publish, pull, or task work.
+_Avoid_: reconcile (the full pass still exists for boot/manual), sweep
+
+**ActiveSessions**:
+B's in-memory set of sids currently owned by a `/v1/stdio` child; GC skips
+them, and a live child whose `--resume`/`--continue` target cannot be
+resolved aborts the GC run.
+_Avoid_: live set, session lock

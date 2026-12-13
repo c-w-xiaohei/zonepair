@@ -44,4 +44,7 @@ growing.
 - A fresh machine A with a pre-existing B store starts with an empty mirror;
   run `stub-client sync` once to bootstrap.
 - `deleteSession` on A removes the mirror file only; B keeps the session
-  until a real deletion op is added to the sync.
+  until B's built-in GC (idle > 3 days, daily) or a real B deletion op
+  removes it. A's daily manifest cleanup then purges the local record/file
+  for any sid B's manifest no longer contains; A-side deletion alone still
+  does not delete B.

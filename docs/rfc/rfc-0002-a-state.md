@@ -4,6 +4,7 @@
 |---|---|
 | Status | Final |
 | Date | 2026-11-17 |
+| Amended | 2026-12-13 — daily cleanup, pull-404 death shape, B GC window (§11) |
 | Scope | zonepair machine A's persistent state: `<mirror>/.sync/state.json`, session classification, crash recovery and corruption degradation |
 | Depends on | RFC 0001 (cursor encoding, changes/publish semantics) |
 | Depended on by | RFC 0003 |
@@ -314,6 +315,36 @@ Sessions without `pull` do not count as "in debt" — they may be registered ses
 
 What this document explicitly does not do: it does not authorize B-side deletion propagation — tombstone semantics is "suppress rebuild by instance + record facts", not a "deletion directive"; whether B-side products are reclaimed is an independent lifecycle need; it builds no sync fields for auxiliary assets (the `<sid>/` directory); it builds no persistent `task` phase for pulls — pull degradation is expressed as `Degraded` return + reconciliation suspension (RFC 0003 §6.3), not restoring a persistent slot for it. **`materialized` is a protocol field**: adding a tier (e.g. a fourth form) or changing its exemption semantics equals modifying the protocol; it goes through the field-level change process, silently extending the enum is not allowed. **Adding or modifying any of the above fields equals modifying the protocol.** Declaration for the death-verdict amendment (rows 10/11/17/18/20, §6.3): **zero schema change** — the field table of §3.2 is untouched, no field is added, removed, or re-meaninged; what changed is row-level predicates and dispositions plus the documented implementation obligations (row 5 cleanup), and v3 state files load without migration.
 
-## 11. Provenance
+## 11. Amendment 2026-12-13 — daily cleanup, pull-404 death shape, B GC window
+
+This amendment supersedes the sweep/death-verdict timing assumptions in §6.1/§6.3/§7.2/§10 and adds the B GC window.
+
+### 11.1 B GC window
+
+B deletes sessions idle > 3 days once per day (RFC 0004). A's mirror is a 3-day sliding window: a session absent from B's manifest is purged locally by the daily cleanup; a session resumed after >3 days is gone on both sides and starts a fresh Claude session (OC's `sessionExists=false` path).
+
+### 11.2 Daily cleanup, cleanup-only
+
+Once per 24h A fetches the manifest (full or delta) and runs a cleanup-only pass: rows 11/18/20/27 only. It never publishes, pulls, or touches `task` rows. `task{validated}` + file is an A-owned publish intent and is not purged on B-absent; `registered`/`pullPending` are reaped only by rows 20/27. A local no-record file is deleted only when its sid is absent from the manifest and it carries neither `forkedFrom` nor a task; a pending fork file is kept.
+
+### 11.3 Pull-404 split
+
+The pull executor's `Missing` outcome is not a universal `Pending`:
+
+- steady `pull` mirror (no task/registered) → immediate Purge (row 18, file-first + record);
+- `task`/`registered` expectation → `Pending`, bounded by the daily rows 20/27;
+- other 404 shape → `Unsupported`, no delete.
+
+`pullPending` does not spare a B-absent `pull` record: the intent's object is gone and traffic re-lands it.
+
+### 11.4 Guard retirement
+
+The mass-absent guard and the armed/`confirmMassDelete` machinery are retired with the 60s sweep. The daily cleanup is the sole death path; the manifest positive criterion + strict server scan are the safety boundary. No dry-run: scheduled deletion is the default.
+
+### 11.5 Tombstones and schema
+
+`deleted` tombstones are kept; the B GC does not remove A's tombstone record, and the daily cleanup does not purge `deleted` records (they carry no file). The state schema is unchanged; the A manifest `version`/`lastSyncAt` live in a `.sync/manifest.json` sidecar, not in `state.json`.
+
+## 12. Provenance
 
 Same as RFC 0001 §12.

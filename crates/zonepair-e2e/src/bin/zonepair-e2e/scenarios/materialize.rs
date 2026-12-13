@@ -37,6 +37,7 @@ pub(crate) async fn t810_prune_drop_revives(server: &Server) {
     let mut b0 = prefix.clone();
     b0.extend_from_slice(&extra);
     write_store_file(server, sid, &b0);
+    ensure_store_indexed(server, sid).await;
 
     // Plant `pull ∧ full` mid-catch-up: the daemon's boot recovery pull
     // has real bytes to land — `wait_mirror_bytes` is the proof it ran
@@ -162,6 +163,7 @@ pub(crate) async fn t811_prune_stub_resume(server: &Server) {
     let mut b0 = prefix.clone();
     b0.extend_from_slice(&extra);
     write_store_file(server, sid, &b0);
+    ensure_store_indexed(server, sid).await;
 
     write_mirror_file(&home, sid, &prefix);
     let mut st = State::empty_v3();

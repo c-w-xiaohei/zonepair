@@ -22,6 +22,7 @@ use crate::scenarios::baseline::{
     real_model_suite, server_never_dials, sess_rides_http, setup_and_bare_shell,
     three_clients_one_server, tool_round_trip, unset_lifecycle,
 };
+use crate::scenarios::manifest_gc::*;
 use crate::scenarios::materialize::*;
 use crate::scenarios::mirror_sync::*;
 use zonepair_client::api;
@@ -69,6 +70,23 @@ async fn mirror_sync_suite(server: &Server) {
     eprintln!("  t811 ok — prune --stub → resume passthrough");
 }
 
+/// The manifest/GC/cleanup suite (T-820–T-823): every scenario spawns its
+/// own server (the GC scenarios need `--gc-idle`/`--gc-interval` flags the
+/// shared fixture never carries) plus fresh MirrorHomes, so it composes
+/// additively with the rest of the suite.
+async fn manifest_gc_suite() {
+    eprintln!("manifest-gc suite (T-820..T-823)");
+    t820_manifest_contract().await;
+    eprintln!("  t820 ok — manifest full/delta/unchanged/too-new");
+    t821_b_gc_then_a_boot_cleanup().await;
+    eprintln!("  t821 ok — B GC → boot manifest purge");
+    t822_pull_404_immediate_purge().await;
+    eprintln!("  t822 ok — live pull-404 immediate purge");
+    t823_live_stdio_survives_gc().await;
+    eprintln!("  t823 ok — live stdio session survives GC");
+    eprintln!("manifest-gc suite: 4/4 scenarios passed (T-820..T-823)");
+}
+
 async fn run_suite() {
     if std::env::var("ZONEPAIR_REAL").is_ok_and(|v| v == "1") {
         eprintln!("real-model suite");
@@ -89,6 +107,7 @@ async fn run_suite() {
     three_clients_one_server(&server.base).await;
     if server.child.is_some() {
         mirror_sync_suite(&server).await;
+        manifest_gc_suite().await;
     } else {
         eprintln!("  note: external server — daemon/crash scenarios not attributable, T-7xx skipped");
     }

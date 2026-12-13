@@ -51,7 +51,6 @@ pub use shared::{ExecCtx, Notify, Shared, Suspended, TASK_BUDGET};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use crate::sync::persist::state::Pull;
-    use crate::sync::state_machine::BProbe;
     use crate::transport::{parse_base, Base};
 
     use super::pool::RetryPolicy;
@@ -65,7 +64,7 @@ pub use shared::{ExecCtx, Notify, Shared, Suspended, TASK_BUDGET};
     }
 
     pub(crate) struct SeenRequest {
-        request_line: String,
+        pub(crate) request_line: String,
         /// Read through (the client blocks if we don't consume it) but
         /// only the request line is asserted on — the publish body is
         /// opaque base64 to these tests.
@@ -189,7 +188,6 @@ pub use shared::{ExecCtx, Notify, Shared, Suspended, TASK_BUDGET};
             shared: shared.clone(),
             base: Some(base.clone()),
             token: None,
-            b_probe: Arc::new(|_| BProbe::Unknown),
         }
     }
 

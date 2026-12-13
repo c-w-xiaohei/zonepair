@@ -38,6 +38,13 @@ async fn stdio_socket(mut ws: WebSocket, state: AppState) {
         }
     };
     let conn = state.seq.fetch_add(1, Ordering::Relaxed);
+    // RFC-0004-b-endpoints §12.4: register which session this child can touch
+    // BEFORE spawning — the GC must never delete underneath a live claude.
+    // The guard is held in a local for the connection's whole lifetime and
+    // dropped on every exit path (spawn failure, socket close, child exit):
+    // Drop, not control flow, owns the unregistration.
+    let session_ref = crate::active::SessionRef::from_argv(&header.argv);
+    let _active_guard = state.active.guard(&session_ref);
     let mut child = match claudeproc::spawn(
         state.store.root(),
         &state.claude_cmd,

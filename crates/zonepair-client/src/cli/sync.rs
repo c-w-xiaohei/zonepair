@@ -36,36 +36,22 @@ struct SyncCli {
     /// After enqueuing, poll until the journal is drained and state settled
     #[arg(long)]
     wait: bool,
-    /// Confirm that the mass deletion the reconcile pass will see is
-    /// intended: the pass executes its death verdicts (B-absent sessions
-    /// lose their mirror file AND record) even when the mass-absent
-    /// guard trips. Bare `sync` never arms — it is a freshness command.
-    #[arg(long)]
-    confirm_delete: bool,
 }
 
 pub(crate) async fn sync_cli(args: &[String]) -> Result<()> {
     let cli: SyncCli = parse_cli("sync", args);
     let wait_flag = cli.wait;
-    let confirm_delete = cli.confirm_delete;
     let mirror = PathBuf::from(resolve_mirror_dir(None));
     enqueue(
         &mirror,
         Intent::Reconcile {
             enqueued_at: state::now_rfc3339(),
-            confirm_mass_delete: confirm_delete,
         },
     )
     .context("enqueuing reconcile intent")?;
 
     if !wait_flag {
-        if confirm_delete {
-            println!(
-                "sync: reconcile intent enqueued (mass-delete confirmed: death verdicts for B-absent sessions will execute)"
-            );
-        } else {
-            println!("sync: reconcile intent enqueued");
-        }
+        println!("sync: reconcile intent enqueued");
         return Ok(());
     }
 
@@ -168,7 +154,6 @@ mod tests {
             &mirror,
             Intent::Reconcile {
                 enqueued_at: state::now_rfc3339(),
-                confirm_mass_delete: false,
             },
         )
         .unwrap();
@@ -183,30 +168,24 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // `sync --confirm-delete` wire evidence: the journal record carries
-    // `confirmMassDelete:true`; bare `sync` carries no such key (absent
-    // IS false — the pre-amendment shape).
+    // The reconcile wire carries no mode keys — the manifest positive
+    // criterion is the pass's sole safety boundary (RFC-0003-zonepaird
+    // §13.2); the CLI has no arming flag anymore.
     #[test]
-    fn sync_confirm_delete_lands_confirm_mass_delete_wire() {
-        let mirror = tmp("synccli", "cmdelete");
+    fn sync_reconcile_wire_is_plain() {
+        let mirror = tmp("synccli", "plainwire");
         let _owner = {
             let sync = state::ensure_sync_dir(&mirror).unwrap();
             crate::daemon::owner::acquire(&sync)
                 .unwrap()
                 .expect("test must own the lock")
         };
-        // Parse-level: the flag exists and defaults off.
-        let cli = try_parse_cli::<SyncCli>("sync", &[s("--confirm-delete")]).unwrap();
-        assert!(cli.confirm_delete);
-        let cli = try_parse_cli::<SyncCli>("sync", &[]).unwrap();
-        assert!(!cli.confirm_delete);
-
-        // The armed intent lands the wire key.
+        // Parse-level: `--confirm-delete` is gone; unknown flags fail.
+        assert!(try_parse_cli::<SyncCli>("sync", &[s("--confirm-delete")]).is_err());
         enqueue(
             &mirror,
             Intent::Reconcile {
                 enqueued_at: state::now_rfc3339(),
-                confirm_mass_delete: true,
             },
         )
         .unwrap();
@@ -217,29 +196,10 @@ mod tests {
             &std::fs::read(dir.join(&entries[0].name)).unwrap(),
         )
         .unwrap();
-        assert_eq!(raw["confirmMassDelete"], serde_json::json!(true));
-        for e in &entries {
-            std::fs::remove_file(dir.join(&e.name)).unwrap();
-        }
-
-        // The bare intent omits the key entirely.
-        enqueue(
-            &mirror,
-            Intent::Reconcile {
-                enqueued_at: state::now_rfc3339(),
-                confirm_mass_delete: false,
-            },
-        )
-        .unwrap();
-        let (entries, _) = journal::read_pending(&dir).unwrap();
-        assert_eq!(entries.len(), 1);
-        let raw: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(dir.join(&entries[0].name)).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            raw.get("confirmMassDelete").is_none(),
-            "bare sync never carries the key: {raw}"
+        assert_eq!(
+            raw,
+            serde_json::json!({"op":"reconcile","scope":"all","enqueuedAt":raw["enqueuedAt"]}),
+            "the wire carries exactly op/scope/enqueuedAt: {raw}"
         );
         std::fs::remove_dir_all(&mirror).unwrap();
     }
@@ -262,7 +222,6 @@ mod tests {
             &journal_dir,
             &Intent::Reconcile {
                 enqueued_at: "t".into(),
-                confirm_mass_delete: false,
             },
         )
         .unwrap();

@@ -4,6 +4,7 @@
 |---|---|
 | Status | Final |
 | Date | 2026-11-17 |
+| Amended | 2026-12-13 — manifest index, GC, O(1) locate (§12) |
 | Scope | zonepair machine B's stub-server: the server-side implementation contract for the two endpoints `changes` and `publish` |
 | Depends on | RFC 0001 (wire contract) |
 | Depended on by | None |
@@ -243,6 +244,30 @@ Version-compatibility behavior defers to RFC 0001 §9 (404 body shape distinguis
 | publish landing `projects/lab` sufficiency for B resume | Open item: real claude resume directory search scope unverified; landing point inherits existing convention |
 | drain→persist ordering | Open item: boundary can only express "written part not crossed", cannot express "everything that should be written is written" (§5) |
 
-## 12. Provenance
+## 12. Amendment 2026-12-13 — manifest index, GC, O(1) locate
+
+This amendment supersedes the optional scan cache and the per-request `find_sync`/`scan` cost in §2.1/§4.2/§10/§11 and adds the manifest and GC.
+
+### 12.1 Manifest endpoint
+
+`GET /v1/store/manifest?since=<version>` returns full (`version`, `generatedAt`, `sessions`) or delta (`version`, `added`, `removed`); `since` current → `unchanged`; unknown/too old → full. Positive criterion as RFC 0001 §12.1. Old B fallback: `GET /v1/store/sessions` (list) as a full snapshot.
+
+### 12.2 Store index
+
+The manifest is the single sid→path index: `locate`, `exists`, `list`, `changes`, `messages`, `fork`, `delete` are O(1) lookups; `find_sync`/`scan` are no longer per-request. `scan` remains for manifest rebuild and GC. The index preserves the duplicate same-sid newest-mtime rule and the temp-name filter. `scan` returns `Result`; a `read_dir` error must fail/incomplete the manifest, never yield a partial list. A missing/unreadable store root is a startup error, not an empty store; a per-request freshness scan that fails answers `500` (reads) or `false` (`exists`) rather than a partial presence answer.
+
+### 12.3 Freshness
+
+Startup full scan; periodic scan (60s/5min); server writes (publish/merge/fork/delete) update the manifest under the write lock; `exists` hit re-`fstat`s, miss rescans or honors a short TTL. A hit whose file vanished re-points to the rescan winner (path refresh, membership-neutral) or, when the scan finds nothing, drops the stale entry as a versioned removal; a discovered winner joins the index as a versioned add. The manifest is a cache: the directory tree is truth; delete the manifest and rebuild. Persist it under `.zonepair/manifest.json` with version/delta; the delta log is bounded (30 days) with full fallback.
+
+### 12.4 GC
+
+Daily: idle = max(`<sid>.jsonl` mtime, `<sid>/` dir mtime) > 3 days; skip sids in `ActiveSessions` (all B Claude children come from `/v1/stdio`); delete `<sid>.jsonl` + `<sid>/`; update the manifest (remove, version++, delta) under the write lock; no dry-run. The first run removes the bulk of a 16.8k store; it is the intended default. Crash window: file-first, manifest-after; an `exists` hit re-`fstat`s; the periodic rebuild closes the window. Two residual windows are declared: a `Latest` child that registers after the run's initial `has_unresolved` check is not seen by that run (the next daily pass covers it), and a failed `<sid>/` removal after a successful file deletion leaves an inert directory residue the manifest no longer tracks. Neither can delete a session file that is not already idle past the window.
+
+### 12.5 Cost
+
+`exists`/`list`/`changes`/`messages`/`fork`/`delete` are O(1) after the index; the GC is one O(n) scan per day. §10's 45-session sweep assumption and §11's optional scan cache are superseded.
+
+## 13. Provenance
 
 Same as RFC 0001 §12.

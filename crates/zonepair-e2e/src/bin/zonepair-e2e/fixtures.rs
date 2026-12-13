@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use zonepair_client::{api, transport as client};
 
@@ -17,31 +17,6 @@ pub(crate) fn tempdir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("zonepair-e2e-{}-{}", std::process::id(), free_port()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// Seed one session with `count` uuid-chained user lines, the way the real
-/// projection writes them (so fork chains are verifiable).
-pub(crate) fn seed_session(store: &Path, session: &str, count: usize) {
-    let proj = store.join("projects").join("proj-a");
-    std::fs::create_dir_all(&proj).unwrap();
-    let mut parent: Option<String> = None;
-    let mut out = String::new();
-    for i in 0..count {
-        let uuid = format!("u-{session}-{i}");
-        out.push_str(
-            &json!({
-                "type": "user",
-                "uuid": uuid,
-                "sessionId": session,
-                "parentUuid": parent,
-                "message": {"role": "user", "content": format!("message {i}")},
-            })
-            .to_string(),
-        );
-        out.push('\n');
-        parent = Some(uuid);
-    }
-    std::fs::write(proj.join(format!("{session}.jsonl")), out).unwrap();
 }
 
 pub(crate) struct Server {
@@ -77,9 +52,19 @@ pub(crate) fn client_bin() -> String {
 }
 
 pub(crate) async fn spawn_server() -> Server {
+    spawn_server_with(&[]).await
+}
+
+/// `spawn_server` with extra trailing argv — the GC scenarios pass
+/// `--gc-idle 0s --gc-interval 1s` here (strictly-greater idle: any
+/// existing file is collectable at the next tick).
+pub(crate) async fn spawn_server_with(extra: &[&str]) -> Server {
     let workdir = tempdir();
     let store = workdir.join("store");
     let logs = workdir.join("logs");
+    // The server fails startup on a missing store root (RFC-0004 §12.2);
+    // a deployment mounts it, the fixture creates it.
+    std::fs::create_dir_all(&store).unwrap();
     std::fs::create_dir_all(&logs).unwrap();
 
     let port = free_port();
@@ -92,6 +77,7 @@ pub(crate) async fn spawn_server() -> Server {
         .arg(mock_bin())
         .arg("--log-dir")
         .arg(&logs)
+        .args(extra)
         .spawn()
         .expect("spawn stub-server");
     let server = Server {

@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use crate::sync::persist::fs;
 use crate::sync::persist::state::{self, CommitLane, Corruption, SessionRecord, State};
-use crate::sync::state_machine::BProbe;
 use crate::transport::Base;
 
 /// §6.2 — single-task logical budget. One retry sequence may span this
@@ -273,30 +272,78 @@ fn shared_of(
     Ok((shared, out.corruption))
 }
 
-/// Everything shared by executors: the disk triple (`Shared`), the wire
-/// endpoint (`None` in tests that never reach the network), and the B
-/// probe reconcile uses.
+/// Everything shared by executors: the disk triple (`Shared`) and the
+/// wire endpoint (`None` in tests that never reach the network). B
+/// presence for reconcile comes from the bulk manifest snapshot fetched
+/// per pass (`fetch_manifest_set`) — the per-sid probe is retired
+/// (RFC-0003-zonepaird §13.2).
 #[derive(Clone)]
 pub struct ExecCtx {
     pub shared: Arc<Shared>,
     pub base: Option<Base>,
     pub token: Option<String>,
-    /// `file present on B?` — production wires `store_exists`; tests inject a
-    /// static answer. `Unknown` must be returned on probe failure.
-    pub b_probe: Arc<dyn Fn(&str) -> BProbe + Send + Sync>,
 }
 
 impl ExecCtx {
+    /// Fetch the bulk presence snapshot for a reconcile pass
+    /// (RFC-0001-sync-protocol §12): one manifest round trip. `since`
+    /// comes from the `.sync/manifest.json` sidecar — but only a FULL
+    /// answer is usable as presence evidence: a `delta`/`unchanged`
+    /// reply names changes, not a set, and the sidecar deliberately
+    /// does not cache the old set (RFC-0002-a-state §11.5), so the
+    /// caller refetches full (`since = None`) and only then updates the
+    /// sidecar. `Ok(None)` means no positive evidence was established —
+    /// endpoint missing or every reply non-positive — and the caller
+    /// runs the pass with `Snapshot(None)`: every death row sees
+    /// Unknown and skips, fail-closed by construction.
+    pub async fn fetch_manifest_set(&self) -> Result<Option<(HashSet<String>, Option<u64>)>> {
+        let Some(base) = self.base.clone() else {
+            return Ok(None);
+        };
+        let token = self.token.as_deref();
+        let since = crate::sync::persist::manifest::load(&self.shared.sync_dir)
+            .map(|s| s.version);
+        let mut reply = crate::api::store_manifest(&base, token, since).await?;
+        if matches!(
+            reply,
+            crate::api::ManifestReply::Delta { .. } | crate::api::ManifestReply::Unchanged { .. }
+        ) {
+            // Delta/unchanged carry no presence set — refetch full.
+            reply = crate::api::store_manifest(&base, token, None).await?;
+        }
+        match reply {
+            crate::api::ManifestReply::Full {
+                version, sessions, ..
+            } => {
+                if let Some(version) = version {
+                    // Best-effort cache write: the sidecar is a cache,
+                    // never a fact — a lost write costs one full refetch
+                    // next time, nothing more.
+                    let _ = crate::sync::persist::manifest::store(
+                        &self.shared.sync_dir,
+                        &crate::sync::persist::manifest::ManifestSidecar {
+                            version,
+                            last_sync_at: crate::sync::persist::time::now_rfc3339(),
+                        },
+                    );
+                }
+                Ok(Some((sessions.into_iter().collect(), version)))
+            }
+            // Delta/Unchanged after the full refetch, or any non-positive
+            // answer — no presence evidence this round.
+            _ => Ok(None),
+        }
+    }
+
     /// Test convenience — production builds `ExecCtx` through
     /// `ExecParts::into_ctx` (daemon startup); unit tests need a
-    /// network-free context three fields shorter.
+    /// network-free context.
     #[cfg(test)]
     pub fn new(shared: Arc<Shared>) -> Self {
         Self {
             shared,
             base: None,
             token: None,
-            b_probe: Arc::new(|_| BProbe::Unknown),
         }
     }
 }

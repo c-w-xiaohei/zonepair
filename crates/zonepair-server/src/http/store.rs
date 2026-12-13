@@ -1,13 +1,15 @@
 //! store (plain HTTP): the `/v1/store/*` session-projection endpoints.
 
 use super::AppState;
+use crate::store::ManifestView;
 use axum::{
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 // ---- store (plain HTTP) -----------------------------------------------------
 
@@ -89,6 +91,36 @@ pub(crate) async fn store_delete(
     Json(json!({"ok": true, "deleted": deleted})).into_response()
 }
 
+/// RFC-0001-sync-protocol §12.1: the bulk presence channel. Exact wire shapes —
+/// full `{version, generatedAt, sessions}`, delta `{version, added, removed}`,
+/// current `{version, unchanged: true}`; an unknown/too-old/unparseable
+/// `since` always falls back to full. Anything outside these shapes is a
+/// protocol error the client must treat as Unknown — so this handler emits
+/// exactly these keys, no more.
+pub(crate) async fn store_manifest(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let since = query.get("since").and_then(|v| v.parse::<u64>().ok());
+    match state.store.manifest(since) {
+        ManifestView::Full { version, generated_at, sessions } => Json(json!({
+            "version": version,
+            "generatedAt": generated_at,
+            "sessions": sessions,
+        }))
+        .into_response(),
+        ManifestView::Delta { version, added, removed } => Json(json!({
+            "version": version,
+            "added": added,
+            "removed": removed,
+        }))
+        .into_response(),
+        ManifestView::Unchanged { version } => {
+            Json(json!({"version": version, "unchanged": true})).into_response()
+        }
+    }
+}
+
 pub(crate) async fn store_list(State(state): State<AppState>) -> Response {
     match state.store.list().await {
         Ok(sessions) => Json(json!({"ok": true, "sessions": sessions})).into_response(),
@@ -130,7 +162,8 @@ mod tests {
 
     fn test_state(root: &std::path::Path) -> AppState {
         AppState {
-            store: Arc::new(Store::new(root.to_path_buf())),
+            active: Arc::new(crate::active::ActiveSessions::new()),
+            store: Arc::new(Store::new(root.to_path_buf()).unwrap()),
             claude_cmd: vec!["true".into()],
             log_dir: root.join("logs"),
             token: None,

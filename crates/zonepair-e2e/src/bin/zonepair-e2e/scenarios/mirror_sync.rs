@@ -282,6 +282,7 @@ pub(crate) async fn t704_sigkill_mid_commit(server: &Server) {
     let mut full = prefix.clone();
     full.extend_from_slice(&suffix);
     write_store_file(server, sid, &full);
+    ensure_store_indexed(server, sid).await;
 
     // A live daemon first — kill it while it owns the write path, then
     // plant exactly the crash-window shape its mid-commit death leaves.
@@ -504,6 +505,7 @@ pub(crate) async fn t707_torn_tail(server: &Server) {
     // complete prefix, and completing the line moves the boundary later.
     let stable = lines_bytes(&session_lines(sid, 2, None));
     write_store_file(server, sid, &stable);
+    ensure_store_indexed(server, sid).await;
     append_store_file(server, sid, b"{\"uuid\":\"t707-torn\",\"x\":");
     let mut daemon = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);
@@ -551,6 +553,7 @@ pub(crate) async fn t708_writer_takeover(server: &Server) {
     let sid = "t708";
     let bytes = lines_bytes(&session_lines(sid, 2, None));
     write_store_file(server, sid, &bytes);
+    ensure_store_indexed(server, sid).await;
 
     let mut d1 = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);
@@ -587,6 +590,7 @@ pub(crate) async fn t709_sync_wait_drain(server: &Server) {
     let sid = "t709";
     let bytes = lines_bytes(&session_lines(sid, 3, None));
     write_store_file(server, sid, &bytes);
+    ensure_store_indexed(server, sid).await;
     write_pull_intent(&home, sid);
 
     let out = run_stub(&home, server, &["sync", "--wait"], Duration::from_secs(90));
@@ -612,6 +616,7 @@ pub(crate) async fn t710_first_pull_overwrite(server: &Server) {
     let sid = "t710";
     let b_bytes = lines_bytes(&session_lines(sid, 3, None));
     write_store_file(server, sid, &b_bytes);
+    ensure_store_indexed(server, sid).await;
     write_mirror_file(&home, sid, b"{\"uuid\":\"a-side-only-garbage\"}\n");
 
     let mut st = State::empty_v3();
@@ -652,6 +657,7 @@ pub(crate) async fn t711_remote_delete_purges(server: &Server) {
     let sid = "t711";
     let bytes = lines_bytes(&session_lines(sid, 2, None));
     write_store_file(server, sid, &bytes);
+    ensure_store_indexed(server, sid).await;
 
     let mut d1 = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);
@@ -708,6 +714,7 @@ pub(crate) async fn t712_tombstone_suppresses(server: &Server) {
     let sid = "t712";
     let bytes = lines_bytes(&session_lines(sid, 2, None));
     write_store_file(server, sid, &bytes);
+    ensure_store_indexed(server, sid).await;
 
     let mut daemon = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);
@@ -767,6 +774,7 @@ pub(crate) async fn t713_b_rewrite_resets(server: &Server) {
     let sid = "t713";
     let old = lines_bytes(&session_lines(sid, 4, None));
     write_store_file(server, sid, &old);
+    ensure_store_indexed(server, sid).await;
 
     let mut daemon = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);
@@ -782,6 +790,7 @@ pub(crate) async fn t713_b_rewrite_resets(server: &Server) {
     // never produce this; the verdict must be `reset`).
     let new = lines_bytes(&session_lines(&format!("{sid}-v2"), 2, None));
     write_store_file(server, sid, &new);
+    ensure_store_indexed(server, sid).await;
     write_pull_intent(&home, sid);
     wait_mirror_bytes("mirror converged to rewritten prefix", &home, sid, &new, Duration::from_secs(30));
     // The cursor commits a beat after the bytes land (the write-order
@@ -916,6 +925,7 @@ pub(crate) async fn t716_mirror_pulls_via_changes(server: &Server) {
     let sid = "t716";
     let mut b = lines_bytes(&session_lines(sid, 2, None));
     write_store_file(server, sid, &b);
+    ensure_store_indexed(server, sid).await;
 
     let mut daemon = spawn_daemon_up(&home, server, &[]);
     write_pull_intent(&home, sid);

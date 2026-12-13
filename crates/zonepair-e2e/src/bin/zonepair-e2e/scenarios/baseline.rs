@@ -91,30 +91,30 @@ pub(crate) async fn tool_round_trip(base: &client::Base) {
 }
 
 pub(crate) async fn sess_rides_http(base: &client::Base, server: &Server) {
-    if server.child.is_some() {
-        // Seeded on disk before the server started; the store reads the
-        // directory per operation, so both sessions are immediately visible.
-        seed_session(&server.store, "session_aaa", 5);
-        seed_session(&server.store, "session_bbb", 3);
-    } else {
-        // External/remote server: seed over the wire instead.
-        let lines: Vec<Value> = (0..5)
+    // Seed over the wire: the manifest index learns disk writes from
+    // claude directly through a freshness rescan or the 60s rebuild, so
+    // a test that seeds the store behind the server's back and then
+    // immediately lists would be racing that cadence. The `sess` surface
+    // itself is what this scenario pins.
+    let _ = server;
+    for (sid, count) in [("session_aaa", 5), ("session_bbb", 3)] {
+        let lines: Vec<Value> = (0..count)
             .map(|i| {
                 let parent = if i == 0 {
                     Value::Null
                 } else {
-                    Value::String(format!("u-a-{}", i - 1))
+                    Value::String(format!("u-{sid}-{}", i - 1))
                 };
                 json!({
                     "type": "user",
-                    "uuid": format!("u-a-{i}"),
-                    "sessionId": "session_aaa",
+                    "uuid": format!("u-{sid}-{i}"),
+                    "sessionId": sid,
                     "parentUuid": parent,
                     "message": {"role": "user", "content": format!("message {i}")},
                 })
             })
             .collect();
-        api::store_merge(base, None, "session_aaa", &lines).await.unwrap();
+        api::store_merge(base, None, sid, &lines).await.unwrap();
     }
 
     let sessions = api::store_list(base, None).await.unwrap();

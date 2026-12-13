@@ -4,6 +4,7 @@
 |---|---|
 | Status | Final |
 | Date | 2026-11-17 |
+| Amended | 2026-12-13 — sweep retirement, manifest sync, pull-404 outcome (§13) |
 | Scope | The execution mechanism advancing sync on zonepair machine A: process model, disk protocol, event sources, task model, waits, crash recovery, argv adaptation |
 | Depends on | RFC 0001 (wire protocol), RFC 0002 (state model) |
 | Depended on by | None |
@@ -428,6 +429,32 @@ Death-verdict note on this table (added by amendment): the two organic-deletion 
 13. **`--confirm-delete` human-factor residual**: the flag is loud and off by default, but nothing mechanically prevents an operator from habitually arming without reading the evidence — same nature as rsync `--max-delete=0`. The mechanism's defense ends at making the flag conspicuous and making the evidence precede it.
 14. **Row-10 compound-window residual**: a crash mid-Purge *and* an independent probe flap to Unknown on the following pass can land the residue on row 10's tombstone — a two-event intersection, declared rather than eliminated (the reverse choice degrades organic-deletion suppression on every outage deterministically; RFC 0002 §6.1).
 
-## 13. Provenance
+## 13. Amendment 2026-12-13 — sweep retirement, manifest sync, pull-404 outcome
+
+This amendment supersedes the 60s sweep, the per-session probe, and the mass-absent guard in §5.3/§6.2/§6.3/§8.2/§9.1/§9.2/§11/§12.
+
+### 13.1 Schedule and work
+
+- `sweep_interval`/`next_sweep` and the periodic `Work::Reconcile` enqueue are deleted.
+- `manifest_interval = 24h` (config) enqueues `Work::Reconcile { manifest: true, cleanup_only: true }`.
+- The boot step 8 pass uses the manifest snapshot; the manual `sync` uses the same.
+- The active set (~2s `changes`) is unchanged.
+
+### 13.2 Evidence and deletions
+
+- `probe_parallel`, `PROBE_LANES`, `needs_b_probe`, `http_b_probe`, `ExecCtx.b_probe`, `ExecParts.b_probe` are deleted; reconcile takes `BEevidence::Snapshot(manifest set)`.
+- `store_exists`/`StoreProbe` remain for `doctor`/`sess`/journal; `BProbe` remains the row-context value.
+- The mass-absent guard, `Work::Reconcile { armed }`, `journal.confirmMassDelete`, `Pool.reconcile_armed`, `sync --confirm-delete` are deleted.
+- The pull executor's `Missing` split (RFC 0002 §11.3): steady pull mirror → immediate Purge; task/registered → `Pending`; other 404 → `Unsupported`.
+
+### 13.3 Pool and first run
+
+`cleanup_only` skips publish/pull/task work and executes only rows 11/18/20/27. The first run after the B GC purges the bulk of a 16.8k mirror; it runs under the existing reconcile barrier, and its duration is accepted as a maintenance cost. The `Pending` 250ms re-queue is bounded by the daily rows 20/27 for registered expectations and does not run for steady pull mirrors.
+
+### 13.4 Boot and cost
+
+Boot step 8's 159s per-session probe cost collapses to one manifest fetch. §11 note 8's 45-session sweep assumption is retired; the steady cost is the active set plus one manifest fetch per day. §12 guard/armed entries (12/13) are retired; the A-mirror-not-a-backup entry remains.
+
+## 14. Provenance
 
 Same as RFC 0001 §12.

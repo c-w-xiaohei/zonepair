@@ -9,5 +9,6 @@
 //! | `materialize.rs` | evict/hydrate/stub execution surface | T-810…T-811 |
 
 pub(crate) mod baseline;
+pub(crate) mod manifest_gc;
 pub(crate) mod materialize;
 pub(crate) mod mirror_sync;

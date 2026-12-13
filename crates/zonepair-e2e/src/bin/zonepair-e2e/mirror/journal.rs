@@ -53,7 +53,6 @@ pub(crate) fn write_reconcile_intent(home: &MirrorHome) {
         home,
         &Intent::Reconcile {
             enqueued_at: state::now_rfc3339(),
-            confirm_mass_delete: false,
         },
     );
 }

@@ -2,7 +2,7 @@ use crate::fixtures::{fail, Server};
 use crate::mirror::MirrorHome;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use zonepair_client::{proto::cursor, sync::engine::reconcile};
+use zonepair_client::{api, proto::cursor, sync::engine::reconcile};
 
 // ---- file fixtures ------------------------------------------------------------
 
@@ -78,6 +78,26 @@ pub(crate) fn write_store_file(server: &Server, sid: &str, bytes: &[u8]) -> Path
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, bytes).unwrap_or_else(|e| fail(&format!("write store {}: {e}", path.display())));
     path
+}
+
+/// Disk-seeded writes go in behind B's back: the manifest index only learns
+/// them through a freshness rescan (or the 60s rebuild). Since the boot
+/// reconcile now fetches the manifest snapshot BEFORE any pull runs, a
+/// just-seeded sid can read as absent for a race window — the cleanup rows
+/// would then consume the session's very first pull intent. One `exists`
+/// probe closes the window: its miss path pays the targeted strict rescan
+/// and indexes the sid, so every later manifest answer carries it. Same
+/// adaptation the wire-seeded `sess_rides_http` already encodes, done
+/// probe-side because the fixture writes raw bytes (torn tails included)
+/// merge cannot produce.
+pub(crate) async fn ensure_store_indexed(server: &Server, sid: &str) {
+    for _ in 0..100 {
+        if matches!(api::store_exists(&server.base, None, sid).await, Ok(api::StoreProbe::Present)) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    fail(&format!("seeded store file {sid} never indexed on B"));
 }
 
 /// Append raw bytes to B's file in place — growth that merge/fork don't

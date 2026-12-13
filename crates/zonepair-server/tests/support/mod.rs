@@ -38,7 +38,7 @@ pub fn tmpdir(tag: &str) -> PathBuf {
 /// test used to spell out.
 pub fn store_at(tag: &str) -> (PathBuf, Store) {
     let root = tmpdir(tag);
-    (root.clone(), Store::new(root))
+    (root.clone(), Store::new(root).expect("fixture store scans cleanly"))
 }
 
 // ---- serve ------------------------------------------------------------------
@@ -59,7 +59,8 @@ impl Server {
 /// framing and handlers all run for real.
 pub async fn serve(root: &Path, token: Option<&str>) -> Server {
     let state = AppState {
-        store: Arc::new(Store::new(root.to_path_buf())),
+        active: Arc::new(zonepair_server::active::ActiveSessions::new()),
+        store: Arc::new(Store::new(root.to_path_buf()).expect("fixture store scans cleanly")),
         claude_cmd: vec!["true".into()],
         log_dir: root.join("logs"),
         token: token.map(str::to_string),

@@ -18,6 +18,9 @@ value counts as unset.
 | `--store DIR` | `STORE`, then `CLAUDE_CONFIG_DIR` | `$HOME/.claude` |
 | `--claude "CMD ARG ..."` | `CLAUDE_CMD` | `claude` |
 | `--log-dir DIR` | `LOG_DIR` | `./stub-logs` |
+| `--gc-enabled BOOL` | `GC_ENABLED` | `true` |
+| `--gc-idle DUR` | `GC_IDLE` | `72h` |
+| `--gc-interval DUR` | `GC_INTERVAL` | `24h` |
 
 ## Connection dispatch
 
@@ -62,7 +65,8 @@ for TLS and auth. Why: ADR-0005.
 | `GET /v1/store/sessions/{id}` | HTTP JSON | `{"exists":true}` / 404 |
 | `GET /v1/store/sessions/{id}/messages` | HTTP JSON | `{"ok":true,"messages":[...]}` |
 | `PUT /v1/store/sessions/{id}/messages` | HTTP JSON, body `{"messages":[...]}` | `{"ok":true,"added","total"}` — append-only union by uuid (mirror sync write path, ADR-0004) |
-| `GET /v1/store/sessions` | HTTP JSON | `{"ok":true,"sessions":["S",...]}` |
+| `GET /v1/store/sessions` | HTTP JSON | `{"ok":true,"sessions":["S",...]}` — the old-B presence fallback |
+| `GET /v1/store/manifest?since=<version>` | HTTP JSON | presence snapshot, three exact shapes: full `{"version","generatedAt","sessions":[...]}`, delta `{"version","added":[...],"removed":[...]}`, or `{"version","unchanged":true}` when `since` equals the current version. An unknown or too-old `since` returns full; a malformed `since` is treated as absent |
 | `POST /v1/store/sessions/{id}/fork` | HTTP JSON, body `{"upTo":uuid}` | `{"sessionId","pairs","messages"}` |
 | `DELETE /v1/store/sessions/{id}` | HTTP JSON | `{"deleted":bool}` |
 | `WS /v1/stdio` | text frame = one protocol line | first frame: hello `{"proto":"stdio-v1",argv,env,cwd}` → ack `{"ok":true}`; control frames use the `{"proto":...}` namespace (`stdin-eof` closes the child's stdin) |
@@ -84,6 +88,31 @@ mirrors the Agent SDK semantics: copy the prefix up to and including `upTo`,
 assign a fresh session id, fresh uuids for every copied line, rewrite the
 `parentUuid` chain (first line keeps its original parent), leave the source
 untouched. Unit-tested in `tests/store.rs`.
+
+### Manifest index and GC
+
+`<store>/.zonepair/manifest.json` is a rebuildable cache of the sid→path
+index — the directory tree is the truth, so deleting the file (or a persist
+failure, which is only a warning) just means the next startup rebuilds it
+from one full scan. The index is what makes `exists`, `list`, `changes`,
+`messages`, `fork` and `delete` O(1) lookups instead of a per-request tree
+scan; the strict scan survives only for manifest rebuild and freshness
+rescans. Duplicate same-sid files still resolve to the newest-mtime winner.
+
+GC runs once per `--gc-interval` (default 24h) and deletes every session
+idle longer than `--gc-idle` (default 72h): both `<sid>.jsonl` and its
+`<sid>/` directory. Idle means `max(<sid>.jsonl mtime, <sid>/ dir mtime)`.
+Sids currently owned by a live `/v1/stdio` child are skipped via the
+in-memory `ActiveSessions` set; a child whose `--resume`/`--continue`
+target cannot be resolved aborts the whole GC run rather than guessing.
+There is no dry-run flag — scheduled deletion is the default, and
+`GC_ENABLED=false` exists only as a staged-deploy switch (see
+DEVELOPMENT.md). Files are removed before the manifest entry, so a crash
+mid-run leaves at worst a stale index hit that `exists` re-verifies away.
+
+Startup requires the store root to exist and be readable: a missing root
+is a startup error, not an empty store — serving an empty store would
+silently write sessions into the wrong filesystem.
 
 **Production note:** this is a re-implementation for the lab. For a real
 deployment the fork should be executed by the Agent SDK on machine B instead;

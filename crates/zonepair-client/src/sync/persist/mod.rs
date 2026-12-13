@@ -6,5 +6,6 @@
 
 pub(crate) mod fs;
 pub mod journal;
+pub mod manifest;
 pub mod state;
 pub(crate) mod time;

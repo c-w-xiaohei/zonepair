@@ -37,9 +37,11 @@
 //! of snapshots, concurrency only reorders evidence collection. State IO
 //! goes through the `SessionStore` seam so a pass can
 //! commit one record at a time under whatever lock discipline the caller
-//! keeps (`State` directly, or the pool's `Arc<Shared>`); B probes come in
-//! through a `&dyn Fn(&str) -> BProbe` seam (production = `store_exists`,
-//! tests = map/constant) so the whole pass is tempdir-testable.
+//! keeps (`State` directly, or the pool's `Arc<Shared>`); B presence comes
+//! in through the `BEevidence` seam (RFC-0001-sync-protocol §12 /
+//! RFC-0003-zonepaird §13.2): one bulk snapshot answers Present/Absent
+//! for every sid in O(1), `Snapshot(None)` answers Unknown everywhere —
+//! the per-sid probe is retired with the 60s sweep.
 //!
 //! Tombstone commits need `deleted.fileId` — `tombstone_file_id()` is also
 //! exported for the journal consumer's `note-remote-delete` probe: the
@@ -48,7 +50,7 @@
 //! reach the tombstone).
 
 use anyhow::Result;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,7 +71,8 @@ use super::shared::{SessionStore, Shared};
 pub enum PassKind {
     /// §9.1 step 8 — crash recovery: `len > bytes` truncates own residue.
     Startup,
-    /// Periodic sweep / manual `reconcile(all)`: any mismatch degrades.
+    /// The daily manifest cleanup / manual `reconcile(all)`: any
+    /// mismatch degrades.
     Steady,
 }
 
@@ -154,6 +157,54 @@ pub trait SessionReap: SessionStore {
     /// longer exists, and traffic re-lands it through the resurrection
     /// channel by design.
     fn purge_commit(&mut self, sync_dir: &Path, sid: &str) -> Result<bool>;
+}
+
+/// The outcome of one file-first purge attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PurgeOutcome {
+    /// File removed (or already absent) and the record committed away.
+    Purged,
+    /// The record's in-lock re-validation spared it — a mid-pass
+    /// tombstone or task row is user intent outranking the death
+    /// verdict. The file is already gone either way.
+    Spared,
+    /// The file itself refused to die: the record MUST NOT be deleted
+    /// (that would orphan live bytes into the fork/orphan rows). The
+    /// caller retries next round — reconcile skips the victim, the pull
+    /// executor books a retry. Carries the IO error for the caller's log.
+    FileError(String),
+}
+
+/// Row 18's file-first purge sequence, shared between the reconcile
+/// pass and the pull executor's immediate-Purge arm
+/// (RFC-0001-sync-protocol §12.2 — one sequence, never duplicated):
+/// remove the file, fsync the directory, then commit the record away —
+/// file first, record last, NEVER the reverse (record-first would
+/// leave an unbound corpse file the fork/orphan rows re-judge —
+/// divergent; file-first crash residue re-classifies to the same
+/// verdict next round — convergent). A file absent or externally
+/// deleted mid-sequence is ENOENT-tolerated. `purge_commit` re-validates
+/// `death_shape` inside the commit lock: a mid-flight tombstone or task
+/// row spares the victim.
+pub fn purge_one_file_first<S: SessionReap>(
+    store: &mut S,
+    sync_dir: &Path,
+    sid: &str,
+    path: &Path,
+) -> Result<PurgeOutcome> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Ok(PurgeOutcome::FileError(e.to_string())),
+    }
+    if let Some(dir) = path.parent() {
+        let _ = fsync_dir(dir);
+    }
+    Ok(if store.purge_commit(sync_dir, sid)? {
+        PurgeOutcome::Purged
+    } else {
+        PurgeOutcome::Spared
+    })
 }
 
 /// The in-lock re-validation shared by `reap_commit` implementations:
@@ -273,11 +324,6 @@ pub struct ReconcileReport {
     /// gone, per-record file-first commits for file-present victims,
     /// the shared batch commit for file-absent ones.
     pub purged: Vec<String>,
-    /// The mass-absent guard tripped this pass (absents ≥ 8 ∧ absents ×
-    /// 2 ≥ answered). When `armed` is false every Purge/Reap verdict was
-    /// withheld; when armed they executed under the explicit override —
-    /// either way the loud note in `notes` carries the counts.
-    pub guard_tripped: bool,
     /// Non-fatal notes worth a log line (length-truncate, re-deleted files,
     /// suspensions).
     pub notes: Vec<String>,
@@ -464,137 +510,34 @@ fn read_content(probe: &mut FileProbe, path: &Path) {
     }
 }
 
-/// The conservative superset deciding whether a sid's verdict can depend
-/// on B at all. `false` means NO row the shape can hit reads the probe —
-/// the sid classifies on `BProbe::Unknown` and the verdict is byte-for-
-/// byte what an answered probe would produce, so the probe is not paid.
-///
-/// Derivation over the §6.1 table, row family by row family:
-///
-/// - **task rows 1–5** never read `b`: every phase of `task` hits rows
-///   1–5 under first-match BEFORE any later row — a `task`-carrying
-///   record is probe-independent even with `pull` alongside (rows 1–5
-///   shadow the pull rows). The predicate does NOT special-case this
-///   (a `task ∧ pull` record still satisfies the `pull` conjunct) —
-///   harmless over-probe, no verdict difference.
-/// - **pull rows 7/8/12/13/14/16** read `b != BProbe::Absent` — they are
-///   `needs_b: false` and fire under `Unknown`/`Present` alike, but
-///   `Absent` diverts the same shape to row 18 (pull ∧ B 404), which is
-///   `needs_b`. Any `pull` record therefore can depend on the probe.
-/// - **rows 19/20/21** (`registered ∧ no pull`) are `needs_b` outright.
-/// - **row 11** (`publishedAt ∧ file`) and **row 18** are `needs_b`; both
-///   are reachable only with `pull` in practice (row 9 covers
-///   `publishedAt ∧ no pull ∧ file` probe-independently) — `publishedAt`
-///   stays in the conjunct regardless: the spec's conservative superset,
-///   at near-zero cost.
-/// - **row 24** (`no fields ∧ file`) is `needs_b`. The forked-file arm
-///   of the same shape hits row 22 probe-independently — but which row
-///   applies is content evidence, not available at pre-screen time, so
-///   the shape probes.
-/// - **row 27** (the zombie reap) is `needs_b`: a `pullPending`-only
-///   record with no file MUST probe — otherwise the reap never fires and
-///   the zombie lives forever (row-27 regression).
-/// - **row 23** (`no record`) is `needs_b` unconditionally.
-/// - Tombstoned records (`deleted` present, bury cleared everything
-///   else): row 0's suppress is probe-independent, and the post-filter
-///   remainder is an all-fields-absent record — `file` absent or
-///   `forked_from` uncertain at pre-screen, but `no_record_fields` is
-///   FALSE for it (`deleted` is a field), so rows 22/24/26 cannot hit;
-///   nothing probe-dependent remains. The conjuncts below answer `false`
-///   for it naturally.
-fn needs_b_probe(rec: Option<&SessionRecord>, file_exists: bool) -> bool {
-    let Some(r) = rec else {
-        // Row 23 (needs_b) is reachable the moment B answers Present.
-        return true;
-    };
-    if r.pull.is_some() || r.registered.is_some() || r.published_at.is_some() {
-        return true;
-    }
-    if r.pull_pending.is_some() {
-        // Row 27 candidate (or over-probe for `pullPending ∧ file`, which
-        // cannot reap — cheap, conservative).
-        return true;
-    }
-    // Row 24 candidate: a fieldless record with a file on disk.
-    file_exists
-        && r.task.is_none()
-        && r.deleted.is_none()
-        && r.materialized.is_none()
+/// B presence evidence for one pass (RFC-0001-sync-protocol §12 /
+/// RFC-0003-zonepaird §13.2): the bulk manifest snapshot replaces the
+/// retired per-sid probe. `Snapshot(Some(set))` answers `Present` for
+/// every sid in the set and `Absent` for every sid outside it — the
+/// server-side scan's positive answer, so death verdicts may run on it.
+/// `Snapshot(None)` answers `Unknown` for every sid: no evidence was
+/// gathered this pass (endpoint missing, reply non-positive), and every
+/// B-dependent row skips the round exactly as an unanswered probe used
+/// to — no deletion verdict ever runs on a guess.
+pub enum BEevidence<'a> {
+    Snapshot(Option<&'a HashSet<String>>),
 }
 
-/// Bounded concurrency for phase-two probing — a compile-time constant by
-/// design (spec §5.3: not a config knob, YAGNI). 16 lanes cover the
-/// RTT-dominated probe cost; the evidence fans out per lane and every
-/// lane's work is independent IO.
-const PROBE_LANES: usize = 16;
-
-/// Phase two of the pass: probe the pre-screened sids with bounded
-/// concurrency. `std::thread::scope` — zero new dependencies, the threads
-/// join before the function returns, so no probe outlives the pass. The
-/// lanes are contiguous chunks of the target list: single-probe latency
-/// is RTT-uniform, so a fair partition costs nothing a work-stealing
-/// queue would earn back. `targets` empty or `len == 1` never spawns a
-/// thread — the serial fallback keeps single-sid passes free of thread
-/// machinery.
-///
-/// Every synchronous probe WAIT (the single-probe fast path as much as
-/// the lane join) is a long block on the calling thread: on a multi-
-/// thread tokio runtime it must ride `block_in_place` so the worker
-/// yields its core and the runtime keeps driving the probes' IO —
-/// otherwise a small runtime (a single free worker) deadlocks exactly
-/// the way the serial probe never could: the pass thread waits on lane
-/// join, the lanes wait on reactor progress, and the reactor waits on
-/// the pass thread. `block_in_place` panics on a `current_thread`
-/// runtime, so the wrap is flavor-gated; outside a runtime (sync tests)
-/// it is a plain call anyway. This coupling is intentional: reconcile
-/// stays generic and tokio-free for evidence semantics, and the one
-/// tokio-aware line is confined to the fan-out mechanics, which are
-/// precisely what the runtime interacts with.
-fn probe_parallel(
-    sids: &[String],
-    b_probe: &(dyn Fn(&str) -> BProbe + Send + Sync),
-) -> HashMap<String, BProbe> {
-    use std::sync::mpsc::channel;
-    let mut out = HashMap::new();
-    if sids.is_empty() {
-        return out;
-    }
-    let on_multi_thread = tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    fn run_blocking<F: FnOnce() -> R, R>(on_multi_thread: bool, f: F) -> R {
-        if on_multi_thread {
-            tokio::task::block_in_place(f)
-        } else {
-            f()
+impl BEevidence<'_> {
+    /// The per-sid answer the classification table consumes. `BProbe`
+    /// stays the row-context type — only its SOURCE changed.
+    pub fn answer(&self, sid: &str) -> BProbe {
+        match self {
+            Self::Snapshot(Some(set)) => {
+                if set.contains(sid) {
+                    BProbe::Present
+                } else {
+                    BProbe::Absent
+                }
+            }
+            Self::Snapshot(None) => BProbe::Unknown,
         }
     }
-    if sids.len() == 1 {
-        let b = run_blocking(on_multi_thread, || b_probe(&sids[0]));
-        out.insert(sids[0].clone(), b);
-        return out;
-    }
-    let lanes = PROBE_LANES.min(sids.len());
-    let width = sids.len().div_ceil(lanes);
-    let (tx, rx) = channel::<(String, BProbe)>();
-    run_blocking(on_multi_thread, || {
-        std::thread::scope(|s| {
-            for chunk in sids.chunks(width) {
-                let tx = tx.clone();
-                s.spawn(move || {
-                    for sid in chunk {
-                        let _ = tx.send((sid.clone(), b_probe(sid)));
-                    }
-                });
-            }
-        });
-    });
-    // Every lane clone is dead after the join — drop our own sender so the
-    // drain terminates.
-    drop(tx);
-    for (sid, b) in rx {
-        out.insert(sid, b);
-    }
-    out
 }
 
 /// First `<sid>.jsonl` hit anywhere under `projects/**` (arbitrary depth —
@@ -621,24 +564,17 @@ struct Snapshot {
     path: Option<PathBuf>,
 }
 
-/// Run one reconciliation pass, three phases (spec §5.1–§5.3):
+/// Run one reconciliation pass, two phases (spec §5.1–§5.2; §5.3's
+/// per-sid probe fan-out is retired with the sweep — RFC-0003 §13.2):
 ///
 /// ```text
 /// phase 1 (serial, cheap):  clone each record, resolve its file path
 ///                           through ONE mirror scan, stat the file,
-///                           read content ONLY for the three verdict
-///                           inputs that consume it (§5.2) — and decide
-///                           whether the verdict can depend on B at all.
-/// phase 2 (parallel):       probe B for exactly those sids, bounded to
-///                           16 lanes (PROBE_LANES) — the boot-time
-///                           serial ~10000 × RTT cost collapses into
-///                           lanes. RFC compatibility: classification is
-///                           a pure function of (rec, file, B) snapshots,
-///                           so concurrency changes only the ORDER the
-///                           evidence is sampled in, never a verdict.
-///                           Unknown answers skip the round unchanged.
-/// phase 3 (serial):         per-sid classify + verdict execution,
-///                           verbatim the pre-D4 loop body.
+///                           read content ONLY for the verdict inputs
+///                           that consume it (§5.2).
+/// phase 2 (serial):         per-sid classify + verdict execution.
+///                           B presence comes from the bulk snapshot —
+///                           O(1) per sid, no IO inside the pass.
 /// ```
 ///
 /// `store` supplies the record table and takes one commit per mutation —
@@ -647,30 +583,29 @@ struct Snapshot {
 /// reap batch: pure record deletion with no execution surface, committed
 /// once at pass end (RFC-0002 §6.3).
 ///
-/// `b_probe` answers "does B still hold this session" per sid; verdicts
+/// `evidence` answers "does B still hold this session" per sid; verdicts
 /// that need it and get `BProbe::Unknown` skip the round (§6 preamble) —
-/// this function never guesses. Sids the pre-screen proves probe-
-/// independent classify on `Unknown` without the probe being paid at all
-/// (their verdict cannot read it). `previously_suspended` lets the
+/// this function never guesses. `previously_suspended` lets the
 /// caller (the pool's runtime overlay) report which sids recovered.
 ///
-/// `armed` is the mass-absent guard's sole bypass: a pass driven by a
-/// `sync --confirm-delete` reconcile intent executes its death verdicts
-/// even when the guard trips; every other pass (periodic sweeps, boot,
-/// bare `sync` — all armed=false) withholds them. The guard itself is
-/// pass-level statistics over probe answers: `absents ≥ 8 ∧ absents × 2
-/// ≥ answered` (answered = Present+Absent, Unknown uncounted) trips it,
-/// because a wrong-root/wrong-backend accident's signature is a near-
-/// total absence sweep, while legitimate steady-state cron churn is a
-/// trickle per pass.
+/// `cleanup_only` is the daily-convergence mode (RFC-0002-a-state §11.2 /
+/// RFC-0003-zonepaird §13.3): the pass executes ONLY the death rows
+/// 11/18/20/27 (Purge/Reap) — publish/pull/task work, suspensions,
+/// orphan registration, first-pull backfill, tombstone execution and
+/// every other action is skipped wholesale. One cleanup-only specific:
+/// a no-record local file whose sid is absent from the snapshot is
+/// DELETED when it carries neither `forkedFrom` nor a task (a pending
+/// fork file is kept). The mass-absent guard does not exist anymore —
+/// the snapshot's positive criterion is the sole safety boundary, so
+/// death verdicts run unarmed by design.
 pub fn run<S: SessionReap>(
     mirror: &Path,
     sync_dir: &Path,
     store: &mut S,
     kind: PassKind,
-    b_probe: &(dyn Fn(&str) -> BProbe + Send + Sync),
+    evidence: &BEevidence,
     previously_suspended: &dyn Fn(&str) -> bool,
-    armed: bool,
+    cleanup_only: bool,
 ) -> Result<ReconcileReport> {
     let mut report = ReconcileReport::default();
     // Row 27/20's batch set plus file-absent Purge victims: all three
@@ -701,7 +636,6 @@ pub fn run<S: SessionReap>(
 
     // ── phase 1: serial snapshot collection ─────────────────────────
     let mut snapshots: BTreeMap<String, Snapshot> = BTreeMap::new();
-    let mut probe_targets: Vec<String> = Vec::new();
     for sid in &sids {
         let rec = store.get(sid);
         let file_rel = rec
@@ -724,9 +658,6 @@ pub fn run<S: SessionReap>(
                 read_content(&mut probe, p);
             }
         }
-        if !probe.unreadable && needs_b_probe(rec.as_ref(), probe.exists) {
-            probe_targets.push(sid.clone());
-        }
         snapshots.insert(
             sid.clone(),
             Snapshot {
@@ -736,56 +667,6 @@ pub fn run<S: SessionReap>(
             },
         );
     }
-
-    // ── phase 2: bounded-parallel B probing ─────────────────────────
-    let bs = probe_parallel(&probe_targets, b_probe);
-
-    // ── the mass-absent guard (E4) ───────────────────────────────────
-    // Pass-level statistics over every probe answer, unbucketed by record
-    // shape: the accident signature is an INDISCRIMINATE absence sweep,
-    // and bucketing would only dilute it. FLOOR=8: a small installation's
-    // total legitimate wipe must not trip the line (and sub-8 accident
-    // loss is bounded); ratio 1/2: "half the store's evidence says the
-    // bytes are gone" is the moral line past which executing irreversible
-    // deletions on autopilot is indefensible. Unknown answers count in
-    // neither number — a B outage shrinks `answered`, which moves the
-    // ratio AWAY from tripping, and the needs_b rows skip the round
-    // anyway: both failure directions fail safe.
-    let mut answered = 0usize;
-    let mut absents = 0usize;
-    for b in bs.values() {
-        match b {
-            BProbe::Present => answered += 1,
-            BProbe::Absent => {
-                answered += 1;
-                absents += 1;
-            }
-            BProbe::Unknown => {}
-        }
-    }
-    let guard_tripped = absents >= 8 && absents * 2 >= answered;
-    if guard_tripped {
-        report.guard_tripped = true;
-        if armed {
-            report.notes.push(format!(
-                "zonepaird: reconcile: mass-absent guard: {absents}/{answered} sessions absent — \
-                 guard tripped but overridden by confirmMassDelete ({absents}/{answered})"
-            ));
-        } else {
-            report.notes.push(format!(
-                "zonepaird: reconcile: mass-absent guard: {absents}/{answered} sessions absent — \
-                 death verdicts withheld; if this deletion is intended, \
-                 re-run: stub-client sync --confirm-delete"
-            ));
-        }
-    }
-    // When the unarmed guard trips, death verdicts are inert this pass:
-    // no file deletion, no record deletion, no batch-set entry — every
-    // other verdict executes normally. The victims re-classify next pass
-    // identically, which is exactly the guard's no-deadlock property:
-    // the loud note repeats until the operator either fixes B or arms a
-    // pass explicitly.
-    let death_withheld = guard_tripped && !armed;
 
     // ── phase 3: serial classify + execution (verbatim pre-D4 logic) ─
     for (sid, snap) in snapshots {
@@ -799,12 +680,58 @@ pub fn run<S: SessionReap>(
                 .push(format!("{sid}: file unreadable — skipped this round"));
             continue;
         }
-        // `bs` holds answers for pre-screened targets only — every other
-        // sid classifies on `Unknown`, which its verdict provably cannot
-        // read (needs_b_probe's conservative superset).
-        let b = bs.get(&sid).copied().unwrap_or(BProbe::Unknown);
+        // The bulk snapshot answers per sid in O(1): `Snapshot(None)`
+        // yields `Unknown` everywhere and every B-dependent row skips
+        // the round — the fail-closed direction, unchanged from the
+        // probe era.
+        let b = evidence.answer(&sid);
         let verdict = state_machine::classify(rec.as_ref(), &probe, b);
         report.verdicts.push((sid.clone(), verdict));
+
+        // ── cleanup-only mode (RFC-0002-a-state §11.2) ──────────────
+        // The daily pass is a DEATH pass: rows 11/18 (Purge) and 20/27
+        // (Reap) execute below exactly as in a full pass; every other
+        // action is skipped wholesale — no publish/pull/task work, no
+        // orphan registration, no tombstone execution, no suspension
+        // bookkeeping. Two shapes deserve explicit mention:
+        //
+        // - `task{validated}` + file (row 3) and every other task row
+        //   never purge by row construction (rows 11/18 require `pull`,
+        //   and `death_shape` re-validates `task` absent) — the RFC's
+        //   "task+file is never purged on B-absent" is structural here,
+        //   and skipping the action layer leaves the row untouched.
+        // - row 24's no-record-fields file: the full pass registers it
+        //   as an orphan; the cleanup pass instead DELETES the file when
+        //   the sid is absent from the manifest and the file carries no
+        //   `forkedFrom` (row 22's fork candidates — pending forks — are
+        //   kept). A tombstoned record never reaches here: row 0
+        //   suppresses it first and tombstones are kept by design.
+        if cleanup_only {
+            if verdict.row == 24 && probe.exists {
+                if let Some(p) = path.as_ref() {
+                    match std::fs::remove_file(p) {
+                        Ok(()) => {
+                            if let Some(dir) = p.parent() {
+                                let _ = fsync_dir(dir);
+                            }
+                            report.purged.push(sid.clone());
+                            report.notes.push(format!(
+                                "{sid}: cleanup: deleted no-record file absent on B ({})",
+                                p.display()
+                            ));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => report.notes.push(format!(
+                            "{sid}: cleanup: no-record file removal failed: {e}"
+                        )),
+                    }
+                }
+            }
+            if !matches!(verdict.action, Action::Purge | Action::Reap) {
+                continue;
+            }
+        }
+
         match verdict.action {
             Action::Steady => {
                 // Row 5's implementation obligation (RFC-0002 §6.1's own
@@ -1025,9 +952,7 @@ pub fn run<S: SessionReap>(
                 // verdict just condemned, which is exactly the
                 // traffic-driven resurrection channel and must only
                 // ever be driven by actual traffic.
-                if !death_withheld {
-                    reap_sids.push(sid.clone());
-                }
+                reap_sids.push(sid.clone());
             }
             Action::Purge => {
                 // Rows 11/18: B confirmed death — file first, record
@@ -1042,15 +967,21 @@ pub fn run<S: SessionReap>(
                 // batch. A file deleted externally mid-pass is covered
                 // by remove_file's ENOENT tolerance — the snapshot's
                 // staleness cannot widen the window.
-                if death_withheld {
-                    continue;
-                }
                 if probe.exists {
                     if let Some(p) = path.as_ref() {
-                        match std::fs::remove_file(p) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => {
+                        match purge_one_file_first(store, sync_dir, &sid, p)? {
+                            PurgeOutcome::Purged => report.purged.push(sid.clone()),
+                            PurgeOutcome::Spared => {
+                                // death_shape re-validation spared it: a
+                                // mid-pass tombstone or task row outranks
+                                // the death verdict. The file is already
+                                // gone — organic rows re-judge the
+                                // residue next pass.
+                                report.notes.push(format!(
+                                    "{sid}: purge: record spared by in-lock re-validation (mid-pass user intent)"
+                                ));
+                            }
+                            PurgeOutcome::FileError(e) => {
                                 // The file refused to die: deleting the
                                 // record now would orphan live bytes into
                                 // the fork/orphan rows. Skip the victim
@@ -1061,21 +992,10 @@ pub fn run<S: SessionReap>(
                                 continue;
                             }
                         }
-                        if let Some(dir) = p.parent() {
-                            let _ = fsync_dir(dir);
-                        }
-                    }
-                    let removed = store.purge_commit(sync_dir, &sid)?;
-                    if removed {
-                        report.purged.push(sid.clone());
                     } else {
-                        // death_shape re-validation spared it: a mid-pass
-                        // tombstone or task row outranks the death
-                        // verdict. The file is already gone — organic
-                        // rows re-judge the residue next pass.
-                        report.notes.push(format!(
-                            "{sid}: purge: record spared by in-lock re-validation (mid-pass user intent)"
-                        ));
+                        // File evidence says present but no path resolved
+                        // — impossible in practice; treat as batch-shape.
+                        purge_batch_sids.push(sid.clone());
                     }
                 } else {
                     purge_batch_sids.push(sid.clone());
@@ -1179,8 +1099,25 @@ mod tests {
         false
     }
 
-    fn b_unknown(_: &str) -> BProbe {
-        BProbe::Unknown
+    /// `Snapshot(None)` — no evidence: every B-dependent row sees Unknown.
+    fn ev_none() -> BEevidence<'static> {
+        BEevidence::Snapshot(None)
+    }
+
+    /// Evidence over a concrete presence set.
+    fn ev(set: &HashSet<String>) -> BEevidence<'_> {
+        BEevidence::Snapshot(Some(set))
+    }
+
+    /// Evidence over the empty presence set — every sid Absent.
+    fn ev_emptyset() -> BEevidence<'static> {
+        static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        BEevidence::Snapshot(Some(EMPTY.get_or_init(HashSet::new)))
+    }
+
+    /// A presence set containing exactly the given sids.
+    fn present_set(sids: &[&str]) -> HashSet<String> {
+        sids.iter().map(|s| s.to_string()).collect()
     }
 
     // T-654/E7 appearance: a fork file with `forkedFrom` and no record gets
@@ -1191,7 +1128,7 @@ mod tests {
         write_session(&mirror, "s2", b"{\"forkedFrom\":{\"sessionId\":\"s1\"}}\n");
         let mut st = State::empty_v3();
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
                 .unwrap();
         let rec = &st.sessions["s2"];
         assert_eq!(rec.task.as_ref().unwrap().phase, state::Phase::Writing);
@@ -1220,7 +1157,7 @@ mod tests {
             },
         );
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
                 .unwrap();
         let rec = &st.sessions["s2"];
         assert!(rec.deleted.is_some(), "task+no file → tombstone");
@@ -1246,7 +1183,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1307,7 +1244,7 @@ mod tests {
             },
         );
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
                 .unwrap();
         assert!(report.work.contains(&Work::Publish { sid: "pub".into() }));
         assert!(report.work.contains(&Work::Pull {
@@ -1340,7 +1277,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Startup,
-            &b_unknown,
+            &ev_none(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1369,7 +1306,7 @@ mod tests {
             &sync,
             &mut st2,
             PassKind::Steady,
-            &b_unknown,
+            &ev_none(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1419,7 +1356,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Present,
+            &ev(&present_set(&["s9", "s15", "s17"])),
             &never_suspended, false,
         )
         .unwrap();
@@ -1458,7 +1395,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1531,7 +1468,7 @@ mod tests {
             &sync,
             &mut store,
             PassKind::Steady,
-            &|_: &str| BProbe::Present,
+            &ev(&present_set(&["bonly"])),
             &never_suspended, false,
         )
         .unwrap();
@@ -1558,7 +1495,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+        run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
             .unwrap();
         let d = st.sessions["s1"].deleted.as_ref().unwrap();
         assert!(d.published_at_delete);
@@ -1590,7 +1527,7 @@ mod tests {
             },
         );
         let (probe, _) = probe_session_file(&mirror, Some("projects/lab/s1.jsonl"), "s1");
-        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
             .unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         if probe.unreadable {
@@ -1616,7 +1553,7 @@ mod tests {
         rec.materialized = Some(state::Materialized::Unloaded);
         st.sessions.insert("s5".into(), rec);
         let report =
-            run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+            run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
                 .unwrap();
         assert!(report.suspended.is_empty());
         assert!(report.work.is_empty());
@@ -1665,9 +1602,7 @@ mod tests {
         }
     }
 
-    fn b_absent(_: &str) -> BProbe {
-        BProbe::Absent
-    }
+
 
     /// A `SessionStore`/`SessionReap` double counting physical commits —
     /// the batch-licence assertion's measuring instrument.
@@ -1738,26 +1673,18 @@ mod tests {
         }
         // A control: a real pull session sharing the pass — it must not
         // be touched (and contributes no commit of its own). It answers
-        // Present, so its verdict is steady/suspend, never a death row —
-        // and it keeps the pass's absent count below the guard floor.
+        // Present, so its verdict is steady/suspend, never a death row.
         st.sessions.insert(
             "real".into(),
             pull_rec("real", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         let mut store = CountingStore::new(st);
-        let probe = |sid: &str| {
-            if sid == "real" {
-                BProbe::Present
-            } else {
-                BProbe::Absent
-            }
-        };
         let report = run(
             &mirror,
             &sync,
             &mut store,
             PassKind::Steady,
-            &probe,
+            &ev(&present_set(&["real"])),
             &never_suspended, false,
         )
         .unwrap();
@@ -1815,7 +1742,7 @@ mod tests {
             &sync,
             &mut store,
             PassKind::Steady,
-            &b_absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1851,7 +1778,7 @@ mod tests {
             &sync,
             &mut store,
             PassKind::Steady,
-            &b_unknown,
+            &ev_none(),
             &never_suspended, false,
         )
         .unwrap();
@@ -1970,7 +1897,7 @@ mod tests {
             &shared.sync_dir,
             &mut store,
             PassKind::Steady,
-            &b_absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2049,7 +1976,7 @@ mod tests {
             &shared.sync_dir,
             &mut store,
             PassKind::Steady,
-            &b_absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2084,7 +2011,7 @@ mod tests {
             &shared.sync_dir,
             &mut store,
             PassKind::Steady,
-            &|_: &str| BProbe::Present,
+            &ev(&present_set(&["zr"])),
             &never_suspended, false,
         )
         .unwrap();
@@ -2117,7 +2044,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &b_absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2130,7 +2057,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Present,
+            &ev(&present_set(&["zd"])),
             &never_suspended, false,
         )
         .unwrap();
@@ -2168,7 +2095,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2316,7 +2243,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Unknown,
+            &ev_none(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2368,7 +2295,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Unknown,
+            &ev_none(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2433,7 +2360,7 @@ mod tests {
             &sync,
             &mut st,
             PassKind::Steady,
-            &|_: &str| BProbe::Absent,
+            &ev_emptyset(),
             &never_suspended, false,
         )
         .unwrap();
@@ -2448,122 +2375,17 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // -- §5.3 pre-screen: probe only what can read the answer --------------
+    // -- §12/§13.2 evidence seam: the bulk snapshot ----------------------
 
+    // Answer binding is positional and trivially exact: a presence set
+    // answers Present for its members and Absent for everything else —
+    // no per-sid channel exists to crosswire. Zombies reap on absence,
+    // registered sids first-pull on presence, in one pass.
     #[test]
-    fn needs_b_probe_table_driven() {
-        let pull_only = || pull_rec("s", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        // No record → row 23 can hit: probe.
-        assert!(needs_b_probe(None, false));
-        assert!(needs_b_probe(None, true));
-        // pull → rows 7/8/12–16 vs 18 discriminate on Absent: probe.
-        assert!(needs_b_probe(Some(&pull_only()), true));
-        assert!(needs_b_probe(Some(&pull_only()), false));
-        // pullPending-only zombie → row 27 is needs_b: probe.
-        assert!(needs_b_probe(Some(&zombie_rec()), false));
-        // registered → rows 19–21 are needs_b: probe.
-        let mut reg = SessionRecord::default();
-        reg.registered = Some(state::Registered {
-            kind: "b-owned".into(),
-            at: "t".into(),
-        });
-        assert!(needs_b_probe(Some(&reg), true));
-        assert!(needs_b_probe(Some(&reg), false));
-        // publishedAt (spec's conservative conjunct): probe.
-        let mut pubed = SessionRecord::default();
-        pubed.published_at = Some("t".into());
-        assert!(needs_b_probe(Some(&pubed), true));
-        // task-carrying: rows 1–5 never read b — but the conjuncts don't
-        // special-case a task+pull mix; the honest no-probe shape is a
-        // bare task record.
-        let mut tasked = SessionRecord::default();
-        tasked.task = Some(Task {
-            file: "f".into(),
-            phase: state::Phase::Validated,
-            first_seen: "t".into(),
-            enqueued_at: "t".into(),
-            last_error: None,
-        });
-        assert!(
-            !needs_b_probe(Some(&tasked), true),
-            "bare task rows 1–5 are probe-independent"
-        );
-        assert!(!needs_b_probe(Some(&tasked), false));
-        // All-empty record WITH a file → row 24 is needs_b: probe.
-        assert!(needs_b_probe(Some(&SessionRecord::default()), true));
-        // …without a file → row 26 is probe-independent: NO probe.
-        assert!(!needs_b_probe(Some(&SessionRecord::default()), false));
-        // Tombstoned-only record: row 0 + fieldless remainder — no
-        // probe-dependent row reachable even with a file (deleted is a
-        // field, so rows 22/24/26 cannot hit): NO probe.
-        let mut tomb = SessionRecord::default();
-        tomb.bury("t", None);
-        assert!(!needs_b_probe(Some(&tomb), true));
-        assert!(!needs_b_probe(Some(&tomb), false));
-    }
-
-    // The probe-count pin of the pre-screen: a mixed pass probes exactly
-    // the needing sids. The zombie MUST be probed (row 27 regression —
-    // a zombie skipped by the pre-screen would live forever), the bare
-    // task record must not.
-    #[test]
-    fn prescreen_probes_only_needing_sids() {
-        let (mirror, sync) = setup("prescreen");
-        let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let probed2 = std::sync::Arc::clone(&probed);
-        let counter = move |sid: &str| {
-            probed2.lock().unwrap().push(sid.to_string());
-            BProbe::Absent
-        };
+    fn snapshot_answers_bind_by_membership() {
+        let (mirror, sync) = setup("evbind");
         let mut st = State::empty_v3();
-        st.sessions.insert("z".into(), zombie_rec());
-        st.sessions.insert(
-            "t1".into(),
-            SessionRecord {
-                task: Some(Task {
-                    file: "projects/lab/t1.jsonl".into(),
-                    phase: state::Phase::Writing,
-                    first_seen: "t".into(),
-                    enqueued_at: "t".into(),
-                    last_error: None,
-                }),
-                ..Default::default()
-            },
-        );
-        write_session(&mirror, "t1", b"{\"a\":1}\n");
-        st.sessions.insert(
-            "p1".into(),
-            pull_rec("p1", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        );
-        let report = run(&mirror, &sync, &mut st, PassKind::Steady, &counter, &never_suspended, false)
-            .unwrap();
-        let got = probed.lock().unwrap().clone();
-        assert!(got.contains(&"z".to_string()), "zombie probed: {got:?}");
-        assert!(got.contains(&"p1".to_string()), "pull probed: {got:?}");
-        assert!(
-            !got.contains(&"t1".to_string()),
-            "bare task rows 1–5 never read the probe: {got:?}"
-        );
-        // …and the zombie actually reaped — the probe answer reached its
-        // verdict through the parallel fan-out.
-        assert!(report.reaped.contains(&"z".to_string()));
-        std::fs::remove_dir_all(&mirror).unwrap();
-    }
-
-    // -- §5.3 parallel fan-out: correctness and concurrency ----------------
-
-    // Answer binding across lanes: every probe answer must land on its
-    // OWN sid — a crosswired answer reaps a registered session or spares
-    // a zombie, so the test forces per-sid DISTINCT answers through the
-    // parallel path and checks the verdicts row by row. 20 targets spans
-    // two lanes minimum.
-    #[test]
-    fn parallel_probe_answers_bind_to_their_own_sids() {
-        let (mirror, sync) = setup("fanout");
-        let mut st = State::empty_v3();
-        // 10 zombies (reap iff Absent) + 10 registered-no-file records
-        // (FirstPull iff Present, Hold iff Absent).
-        for n in 0..10 {
+        for n in 0..4 {
             st.sessions.insert(format!("z{n}"), zombie_rec());
             st.sessions.insert(
                 format!("r{n}"),
@@ -2576,84 +2398,59 @@ mod tests {
                 },
             );
         }
-        let probe = |sid: &str| {
-            // Zombies answer Absent, registered answer Present — the
-            // distinctness is in the sid prefix, and the verdicts below
-            // differ row-for-row.
-            if sid.starts_with('z') {
-                BProbe::Absent
-            } else {
-                BProbe::Present
-            }
-        };
         let mut store = CountingStore::new(st);
-        // 10 absents out of 20 answered trips the mass-absent guard —
-        // this test's pass must be armed so its reaps execute (the
-        // guard's own tests cover the withholding semantics).
+        let set = present_set(&["r0", "r1", "r2", "r3"]);
         let report = run(
             &mirror,
             &sync,
             &mut store,
             PassKind::Steady,
-            &probe,
-            &never_suspended, true,
+            &ev(&set),
+            &never_suspended, false,
         )
         .unwrap();
-        // Every zombie reaped — its OWN Absent answer, not a neighbor's.
-        for n in 0..10 {
+        for n in 0..4 {
             assert!(
                 report.reaped.contains(&format!("z{n}")),
-                "z{n} reaped on its own Absent"
+                "z{n} reaped — not in the presence set"
             );
-        }
-        // Every registered sid hit row 21 — its OWN Present answer.
-        for n in 0..10 {
             let sid = format!("r{n}");
             assert!(
                 report
                     .verdicts
                     .iter()
                     .any(|(s, v)| s == &sid && v.row == 21),
-                "{sid} first-pull row 21 on its own Present: {:?}",
-                report.verdicts.iter().filter(|(s, _)| s.starts_with('r')).collect::<Vec<_>>()
+                "{sid} first-pull row 21 — in the presence set"
             );
         }
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // The concurrency is real, not decorative: overlapping probes must be
-    // observed in flight. A barrier-style probe that sleeps briefly makes
-    // serialization provably visible (max concurrency would be 1); lane
-    // overlap drives it above 1. This is a lane count, not a wall-clock
-    // assertion — no timing flakiness beyond the 5ms sleep granularity.
+    // `Snapshot(None)` answers Unknown for every sid: no death verdicts,
+    // no first pulls — the pass is inert on the B axis exactly as an
+    // unanswered probe round used to be.
     #[test]
-    fn parallel_probe_actually_overlaps() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
-        let inflight = std::sync::Arc::new(AtomicUsize::new(0));
-        let max_inflight = std::sync::Arc::new(AtomicUsize::new(0));
-        let inflight2 = std::sync::Arc::clone(&inflight);
-        let max2 = std::sync::Arc::clone(&max_inflight);
-        let probe = move |_sid: &str| {
-            let now = inflight2.fetch_add(1, AOrd::SeqCst) + 1;
-            max2.fetch_max(now, AOrd::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            inflight2.fetch_sub(1, AOrd::SeqCst);
-            BProbe::Present
-        };
-        let targets: Vec<String> = (0..8).map(|n| format!("t{n}")).collect();
-        let out = probe_parallel(&targets, &probe);
-        assert_eq!(out.len(), 8, "every target answered");
-        assert!(out.values().all(|b| *b == BProbe::Present));
-        assert!(
-            max_inflight.load(AOrd::SeqCst) > 1,
-            "probes overlapped in flight — max concurrency {}",
-            max_inflight.load(AOrd::SeqCst)
+    fn snapshot_none_never_answers_death() {
+        let (mirror, sync) = setup("evnone");
+        let mut st = State::empty_v3();
+        st.sessions.insert("z".into(), zombie_rec());
+        st.sessions.insert(
+            "p".into(),
+            pull_rec("p", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
-        // Degenerate inputs never spawn and never lose answers.
-        let empty: [String; 0] = [];
-        assert!(probe_parallel(&empty, &probe).is_empty());
-        let one = probe_parallel(&["solo".to_string()], &probe);
-        assert_eq!(one.get("solo"), Some(&BProbe::Present));
+        let report = run(
+            &mirror,
+            &sync,
+            &mut st,
+            PassKind::Steady,
+            &ev_none(),
+            &never_suspended, false,
+        )
+        .unwrap();
+        assert!(report.reaped.is_empty() && report.purged.is_empty());
+        assert!(st.sessions.contains_key("z"));
+        assert!(st.sessions.contains_key("p"));
+        std::fs::remove_dir_all(&mirror).unwrap();
     }
 
     // -- Purge execution: rows 11/18 (B-confirmed death) -----------------
@@ -2681,7 +2478,7 @@ mod tests {
             pull_rec("p18", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
         for (sid, f, row) in [("p11", &f11, 11u8), ("p18", &f18, 18u8)] {
@@ -2720,7 +2517,7 @@ mod tests {
         }
         let mut store = CountingStore::new(st);
         let report = run(
-            &mirror, &sync, &mut store, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut store, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
         for n in 1..=4 {
@@ -2738,7 +2535,7 @@ mod tests {
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // -- the mass-absent guard (E4) -------------------------------------
+    // -- mass-absence executes unarmed (guard retired, RFC-0003 §13.2) ---
 
     fn absent_pull_state(n: usize) -> State {
         let mut st = State::empty_v3();
@@ -2751,141 +2548,223 @@ mod tests {
         st
     }
 
-    // 10 absent out of 10 answered: the guard trips and NOTHING executes —
-    // every victim's record survives, no file is touched, no batch commit
-    // lands, and the loud note carries the counts plus the arming command.
+    // The guard is gone: a 10-of-10 absence sweep is exactly what the
+    // daily cleanup exists to execute (the B GC purges the bulk of an
+    // idle mirror in one shot). Death verdicts run unconditionally —
+    // the manifest positive criterion upstream is the sole safety
+    // boundary, so every victim's file AND record die in the same pass.
     #[test]
-    fn guard_withholds_all_death_verdicts_when_tripped() {
-        let (mirror, sync) = setup("guard-trip");
+    fn mass_absence_executes_without_any_guard() {
+        let (mirror, sync) = setup("massabsent");
         write_session(&mirror, "d0", b"{\"a\":1}\n");
         let mut st = absent_pull_state(10);
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
-        assert!(report.guard_tripped);
-        assert!(report.purged.is_empty(), "zero purges under a tripped guard");
-        assert!(report.reaped.is_empty());
-        for i in 0..10 {
-            assert!(
-                st.sessions.contains_key(&format!("d{i}")),
-                "d{i}'s record survives — the verdict is withheld, not executed"
-            );
-        }
-        assert!(
-            mirror.join("projects/lab/d0.jsonl").exists(),
-            "no file is touched"
-        );
-        let note = report
-            .notes
-            .iter()
-            .find(|n| n.contains("mass-absent guard"))
-            .expect("the loud note is mandatory");
-        assert!(note.contains("10/10"), "counts in the note: {note}");
-        assert!(
-            note.contains("stub-client sync --confirm-delete"),
-            "the note carries the arming instruction: {note}"
-        );
-        // …but the verdicts were still classified — the guard blocks
-        // execution, not judgment.
-        assert!(
-            report.verdicts.iter().any(|(_, v)| v.action == Action::Purge),
-            "verdicts classify normally: {:?}",
-            report.verdicts
-        );
-        std::fs::remove_dir_all(&mirror).unwrap();
-    }
-
-    // The armed pass is the sole bypass: same shape, armed=true — every
-    // death verdict executes and the note records the override.
-    #[test]
-    fn armed_pass_executes_under_tripped_guard() {
-        let (mirror, sync) = setup("guard-armed");
-        let mut st = absent_pull_state(10);
-        let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, true,
-        )
-        .unwrap();
-        assert!(report.guard_tripped, "the guard still trips — arming overrides, not erases");
-        assert_eq!(report.purged.len(), 10, "every victim purged");
+        assert_eq!(report.purged.len(), 10, "every victim purged — no guard withholds");
         for i in 0..10 {
             assert!(!st.sessions.contains_key(&format!("d{i}")));
         }
-        let note = report
-            .notes
-            .iter()
-            .find(|n| n.contains("overridden by confirmMassDelete"))
-            .expect("the override is logged");
-        assert!(note.contains("10/10"), "{note}");
+        assert!(
+            !mirror.join("projects/lab/d0.jsonl").exists(),
+            "the file dies with the record"
+        );
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
-    // FLOOR boundary: 7 absents of 7 answered must NOT trip (sub-8
-    // accident loss is bounded, small-installation wipes are legitimate);
-    // 8 of 8 must. Ratio boundary: 8 absents among 17 answered is below
-    // half (8×2=16 < 17) — no trip; 8 among 16 is exactly half — trips.
+    // -- cleanup-only mode (RFC-0002-a-state §11.2) ----------------------
+
+    // The daily pass executes ONLY rows 11/18/20/27: death verdicts land
+    // while every other action is skipped — no publish work for a
+    // validated task, no pull work for a pending, no orphan registration
+    // for a scan hit, no tombstone execution, no first-pull backfill.
     #[test]
-    fn guard_floor_and_ratio_boundaries() {
-        let (mirror, sync) = setup("guard-floor");
-        // 7/7 absent — below the floor: executes.
-        let mut st = absent_pull_state(7);
+    fn cleanup_only_executes_death_rows_and_skips_the_rest() {
+        let (mirror, sync) = setup("cleanup");
+        // Death shapes: a pull victim (row 18) and a zombie (row 27).
+        write_session(&mirror, "v", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        st.sessions.insert(
+            "v".into(),
+            pull_rec("v", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        st.sessions.insert("z".into(), zombie_rec());
+        // Work shapes that a full pass would act on:
+        st.sessions.insert(
+            "pub".into(),
+            SessionRecord {
+                task: Some(Task {
+                    file: "projects/lab/pub.jsonl".into(),
+                    phase: state::Phase::Validated,
+                    first_seen: "t".into(),
+                    enqueued_at: "t".into(),
+                    last_error: None,
+                }),
+                ..Default::default()
+            },
+        );
+        write_session(&mirror, "pub", b"{\"forkedFrom\":{\"sessionId\":\"x\"}}\n");
+        st.sessions.insert(
+            "pp".into(),
+            SessionRecord {
+                pull_pending: Some(state::PullPending {
+                    target: "latest".into(),
+                    enqueued_at: "t".into(),
+                    record: None,
+                }),
+                pull: Some(state::Pull {
+                    cursor: "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    file: "projects/lab/pp.jsonl".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        write_session(&mirror, "pp", b"1234567");
+        // A registered expectation whose B product never appeared — row
+        // 20 IS a death row: it reaps in cleanup mode.
+        st.sessions.insert(
+            "reg".into(),
+            SessionRecord {
+                registered: Some(state::Registered {
+                    kind: "b-owned".into(),
+                    at: "t".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        // `pp` is still present on B (its pull mirror is live); the
+        // rest are absent — exactly the deaths the daily pass executes.
+        let set = present_set(&["pp"]);
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror,
+            &sync,
+            &mut st,
+            PassKind::Steady,
+            &ev(&set),
+            &never_suspended,
+            true,
         )
         .unwrap();
-        assert!(!report.guard_tripped);
-        assert_eq!(report.purged.len(), 7, "sub-floor absents execute normally");
+        // Death rows executed: the pull victim purged (file + record),
+        // the zombie and the void registered expectation reaped.
+        assert!(report.purged.contains(&"v".to_string()), "row 18 purge executes");
+        assert!(!mirror.join("projects/lab/v.jsonl").exists());
+        assert!(!st.sessions.contains_key("v"));
+        assert!(report.reaped.contains(&"z".to_string()), "row 27 reap executes");
+        assert!(report.reaped.contains(&"reg".to_string()), "row 20 reap executes");
+        assert!(!st.sessions.contains_key("z"));
+        assert!(!st.sessions.contains_key("reg"));
+        // Everything else skipped: no publish work, no pull work, no
+        // orphan task row minted — and the task record is UNTOUCHED
+        // (task+file is never purged on B-absent).
+        assert!(report.work.is_empty(), "cleanup-only produces no work: {:?}", report.work);
+        assert!(st.sessions["pub"].task.is_some(), "the validated task survives untouched");
+        assert!(st.sessions["pub"].deleted.is_none());
+        assert!(
+            mirror.join("projects/lab/pub.jsonl").exists(),
+            "the task file is never touched"
+        );
+        assert!(st.sessions["pp"].pull.is_some(), "the pull+pending record survives this round");
+        assert!(report.suspended.is_empty());
         std::fs::remove_dir_all(&mirror).unwrap();
+    }
 
-        // 8/8 — at the floor: trips.
-        let (mirror, sync) = setup("guard-floor8");
-        let mut st = absent_pull_state(8);
+    // task{validated} + file is never purged on B-absent — the RFC's
+    // explicit publish-intent protection, structural through death_shape
+    // (task absent is a conjunct) even if a row did fire.
+    #[test]
+    fn cleanup_only_never_purges_task_records() {
+        let (mirror, sync) = setup("cleanup-task");
+        write_session(&mirror, "t", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        st.sessions.insert(
+            "t".into(),
+            SessionRecord {
+                task: Some(Task {
+                    file: "projects/lab/t.jsonl".into(),
+                    phase: state::Phase::Validated,
+                    first_seen: "t".into(),
+                    enqueued_at: "t".into(),
+                    last_error: None,
+                }),
+                // Even a pull riding along cannot make it purgeable:
+                // rows 1–5 shadow rows 11/18 entirely.
+                ..pull_rec("t", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            },
+        );
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, true,
         )
         .unwrap();
-        assert!(report.guard_tripped, "8/8 trips");
-        assert!(report.purged.is_empty());
+        assert!(report.purged.is_empty() && report.reaped.is_empty());
+        assert!(st.sessions["t"].task.is_some());
+        assert!(st.sessions["t"].pull.is_some());
+        assert!(mirror.join("projects/lab/t.jsonl").exists());
         std::fs::remove_dir_all(&mirror).unwrap();
+    }
 
-        // 8 absents among 17 answered — just below the half line: no trip.
-        let (mirror, sync) = setup("guard-ratio-low");
-        let mut st = absent_pull_state(8);
-        for i in 0..9 {
-            st.sessions.insert(
-                format!("p{i}"),
-                pull_rec(&format!("p{i}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            );
-        }
-        let probe = |sid: &str| {
-            if sid.starts_with('p') { BProbe::Present } else { BProbe::Absent }
-        };
+    // No-record local files: absent from the manifest + no forkedFrom +
+    // no task → the cleanup pass DELETES the file. A fork-shaped file
+    // (pending fork) is kept; a sid still present on B is kept.
+    #[test]
+    fn cleanup_only_no_record_file_rules() {
+        let (mirror, sync) = setup("cleanup-files");
+        let orphan = write_session(&mirror, "orp", b"{\"a\":1}\n");
+        let fork = write_session(&mirror, "frk", b"{\"forkedFrom\":{\"sessionId\":\"x\"}}\n");
+        let alive = write_session(&mirror, "alv", b"{\"a\":1}\n");
+        let mut st = State::empty_v3();
+        // Only `alv` survives on B.
+        let set = present_set(&["alv"]);
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &probe, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev(&set), &never_suspended, true,
         )
         .unwrap();
-        assert!(!report.guard_tripped, "8/17 is below half — no trip");
-        assert_eq!(report.purged.len(), 8);
+        assert!(!orphan.exists(), "non-fork no-record file absent on B is deleted");
+        assert!(fork.exists(), "pending fork file is kept");
+        assert!(alive.exists(), "B-present file is kept");
+        assert!(report.purged.contains(&"orp".to_string()));
+        assert!(!report.purged.contains(&"frk".to_string()));
+        // …and a full (non-cleanup) pass keeps ALL of them — the file
+        // deletion is cleanup-only behavior; the full pass orphans the
+        // non-fork file instead.
+        let mut st2 = State::empty_v3();
+        let report2 = run(
+            &mirror, &sync, &mut st2, PassKind::Steady, &ev(&set), &never_suspended, false,
+        )
+        .unwrap();
+        assert!(fork.exists() && alive.exists());
+        assert!(
+            report2.purged.is_empty(),
+            "a full pass never deletes no-record files: {:?}",
+            report2.purged
+        );
         std::fs::remove_dir_all(&mirror).unwrap();
+    }
 
-        // 8 absents among 16 answered — exactly half: trips (×2 ≥).
-        let (mirror, sync) = setup("guard-ratio-half");
-        let mut st = absent_pull_state(8);
-        for i in 0..8 {
-            st.sessions.insert(
-                format!("p{i}"),
-                pull_rec(&format!("p{i}"), "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            );
-        }
-        let probe = |sid: &str| {
-            if sid.starts_with('p') { BProbe::Present } else { BProbe::Absent }
-        };
+    // Tombstones survive the cleanup pass: a `deleted` record is never
+    // purged (rows 11/18/20/27 all exclude it by shape), and row 0's
+    // re-delete does not run in cleanup mode — the tombstone itself is
+    // durable evidence the daily pass must not touch.
+    #[test]
+    fn cleanup_only_keeps_tombstones() {
+        let (mirror, sync) = setup("cleanup-tomb");
+        let bytes = b"{\"x\":1}\n";
+        write_session(&mirror, "tb", bytes);
+        let mut st = State::empty_v3();
+        let mut rec = pull_rec("tb", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        rec.bury("t", Some(state::file_id_of(bytes)));
+        st.sessions.insert("tb".into(), rec);
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &probe, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, true,
         )
         .unwrap();
-        assert!(report.guard_tripped, "8/16 is exactly half — trips");
-        assert!(report.purged.is_empty());
+        assert!(st.sessions["tb"].deleted.is_some(), "tombstone record kept");
+        assert!(report.purged.is_empty() && report.reaped.is_empty());
+        assert!(
+            mirror.join("projects/lab/tb.jsonl").exists(),
+            "cleanup never executes row 0's re-delete — the file survives the daily pass"
+        );
         std::fs::remove_dir_all(&mirror).unwrap();
     }
 
@@ -2909,7 +2788,7 @@ mod tests {
         // no file ∧ full.
         st.sessions.insert("h2".into(), published_pull_rec("h2"));
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
         for sid in ["h1", "h2"] {
@@ -2937,7 +2816,7 @@ mod tests {
         st.sessions.insert("h2".into(), published_pull_rec("h2"));
         let report = run(
             &mirror, &sync, &mut st, PassKind::Steady,
-            &|_: &str| BProbe::Present, &never_suspended, false,
+            &ev(&present_set(&["h2"])), &never_suspended, false,
         )
         .unwrap();
         assert!(
@@ -2971,7 +2850,7 @@ mod tests {
                 ..pull_rec("s", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             },
         );
-        run(&mirror, &sync, &mut st, PassKind::Steady, &b_unknown, &never_suspended, false)
+        run(&mirror, &sync, &mut st, PassKind::Steady, &ev_none(), &never_suspended, false)
             .unwrap();
         let rec = &st.sessions["s"];
         assert!(rec.task.is_none(), "the published task row is cleaned");
@@ -2980,7 +2859,7 @@ mod tests {
         // rows instead of the row-5 shadow — the cleanup is what makes
         // rows 11/18 reachable for genuinely published sessions.
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
         let v = report
@@ -3010,7 +2889,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        run(&mirror, &sync, &mut st2, PassKind::Steady, &b_unknown, &never_suspended, false)
+        run(&mirror, &sync, &mut st2, PassKind::Steady, &ev_none(), &never_suspended, false)
             .unwrap();
         assert!(
             st2.sessions["c"].task.is_some(),
@@ -3081,7 +2960,7 @@ mod tests {
             pull_rec("ps", "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
         let report = run(
-            &mirror, &sync, &mut st, PassKind::Steady, &b_absent, &never_suspended, false,
+            &mirror, &sync, &mut st, PassKind::Steady, &ev_emptyset(), &never_suspended, false,
         )
         .unwrap();
         assert_eq!(report.purged, vec!["ps".to_string()]);
@@ -3117,7 +2996,7 @@ mod tests {
         // live, not theoretical.
         let report = run(
             &mirror, &sync, &mut st, PassKind::Steady,
-            &|_: &str| BProbe::Present, &never_suspended, false,
+            &ev(&present_set(&["ps"])), &never_suspended, false,
         )
         .unwrap();
         assert!(report.work.contains(&Work::Pull {

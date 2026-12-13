@@ -23,7 +23,7 @@
 //!   ├─ drain_journal             → consume intents, feed the pool
 //!   ├─ pool.dispatch             → fill free worker lanes
 //!   ├─ E4 active-set tick ~2s    → Pull for recently-active sids
-//!   ├─ sweep tick ~60s           → one Steady reconcile pass
+//!   ├─ manifest tick ~24h        → one cleanup-only reconcile pass
 //!   ├─ owner.lock heartbeat      → mtime bump every round (liveness)
 //!   └─ round > heartbeat_max     → exit (self-heartbeat, §3.3)
 //! ```
@@ -45,8 +45,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::api;
-use crate::sync::state_machine::BProbe;
 use crate::sync::persist::journal::Intent;
 use crate::sync::state;
 use crate::sync::engine::Work;
@@ -68,8 +66,12 @@ pub struct DaemonConfig {
     pub journal_poll: Duration,
     /// E4 active-set tick (~2 s, §8.2 Δ_active).
     pub active_interval: Duration,
-    /// Whole-library sweep (~60 s, §8.2 Δ_idle) — a Steady reconcile.
-    pub sweep_interval: Duration,
+    /// The daily convergence tick (~24 h, RFC-0002-a-state §11.2 /
+    /// RFC-0003-zonepaird §13.1) — one cleanup-only reconcile pass over
+    /// fresh manifest evidence. The 60 s probe sweep is retired: per-sid
+    /// freshness rides the pull path, and death verdicts need no tighter
+    /// cadence than a day.
+    pub manifest_interval: Duration,
     /// A main-loop round lasting longer than this kills the process —
     /// the self-heartbeat (§3.3). 30 s in production.
     pub heartbeat_max_round: Duration,
@@ -87,7 +89,7 @@ impl Default for DaemonConfig {
         Self {
             journal_poll: Duration::from_millis(50),
             active_interval: Duration::from_secs(2),
-            sweep_interval: Duration::from_secs(60),
+            manifest_interval: Duration::from_secs(24 * 60 * 60),
             heartbeat_max_round: Duration::from_secs(30),
             active_ttl: Duration::from_secs(600),
             stop_grace: Duration::from_secs(3),
@@ -110,56 +112,12 @@ pub enum ExitReason {
     BootedOnly,
 }
 
-/// The production `b_probe` (§3.7 seam): `store_exists` over the wire.
-/// `ExecCtx.b_probe` is a sync `Fn`, so the async call goes through
-/// `block_in_place` — reconcile passes run inside pool tasks on the
-/// multi-thread runtime, where that is legal.
-///
-/// The runtime `Handle` is captured AT CONSTRUCTION, not discovered per
-/// call: reconcile §5.3 fans probes out onto `std::thread::scope` lanes,
-/// which are plain OS threads — the worker's thread-local runtime
-/// context does not propagate, so `Handle::current()` would panic there.
-/// A captured `Handle` is self-contained: `handle.block_on` enters the
-/// runtime from any thread, and `block_in_place` outside the runtime
-/// context is itself a plain call (tokio's documented no-op path), so
-/// lane threads, pool workers, and the sync boot path all execute the
-/// same closure correctly. Any probe failure or an
-/// absent endpoint answers `Unknown` — never guessed.
-fn http_b_probe(base: Option<&Base>, token: Option<String>) -> Arc<dyn Fn(&str) -> BProbe + Send + Sync> {
-    let base = base.cloned();
-    // `try_current`, never `current`: construction without a runtime
-    // (unit tests wiring parts by hand) must not panic — a probe with no
-    // runtime is simply always Unknown, the same answer the no-endpoint
-    // arm gives, and never a guess either way.
-    let handle = tokio::runtime::Handle::try_current().ok();
-    Arc::new(move |sid: &str| {
-        let (Some(base), Some(handle)) = (base.clone(), handle.clone()) else {
-            return BProbe::Unknown;
-        };
-        let token = token.clone();
-        let sid = sid.to_string();
-        // `store_exists`'s positive criterion already classifies the
-        // answer three ways — this mapping is verbatim: a Present/
-        // Absent verdict passes through untouched, and every failure
-        // (transport, off-shape body, missing endpoint) collapses into
-        // Unknown. Never guessed.
-        match tokio::task::block_in_place(|| {
-            handle.block_on(api::store_exists(&base, token.as_deref(), &sid))
-        }) {
-            Ok(api::StoreProbe::Present) => BProbe::Present,
-            Ok(api::StoreProbe::Absent) => BProbe::Absent,
-            Ok(api::StoreProbe::Unknown) | Err(_) => BProbe::Unknown,
-        }
-    })
-}
-
-/// Production wiring for `ExecParts`: base + token + the HTTP probe.
+/// Production wiring for `ExecParts`: base + token. B presence for
+/// reconcile comes from the bulk manifest fetch inside each pass
+/// (`ExecCtx::fetch_manifest_set`, RFC-0003-zonepaird §13.2) — the
+/// per-sid probe is retired.
 pub fn exec_parts(base: Option<Base>, token: Option<String>) -> ExecParts {
-    ExecParts {
-        b_probe: Some(http_b_probe(base.as_ref(), token.clone())),
-        base,
-        token,
-    }
+    ExecParts { base, token }
 }
 
 /// The whole process: boot (steps 1–8) then the main loop.
@@ -200,7 +158,7 @@ pub async fn run_loop(booted: &Booted, cfg: &DaemonConfig) -> Result<ExitReason>
     } = booted;
     let mut last_active = HashMap::<String, Instant>::new();
     let mut next_active = Instant::now() + cfg.active_interval;
-    let mut next_sweep = Instant::now() + cfg.sweep_interval;
+    let mut next_manifest = Instant::now() + cfg.manifest_interval;
 
     // §3.3 hang escape — a SEPARATE thread, not a loop-tail measure:
     // a round that truly wedges (NFS stall, hung flock semantics) never
@@ -292,9 +250,9 @@ pub async fn run_loop(booted: &Booted, cfg: &DaemonConfig) -> Result<ExitReason>
                     }
                     Err(e) => {
                         eprintln!(
-                            "zonepaird: journal drain failed: {e:#} — suspended until next sweep"
+                            "zonepaird: journal drain failed: {e:#} — suspended until next retry"
                         );
-                        drain_retry_at = now + cfg.sweep_interval;
+                        drain_retry_at = now + Duration::from_secs(60);
                     }
                 }
             }
@@ -326,16 +284,17 @@ pub async fn run_loop(booted: &Booted, cfg: &DaemonConfig) -> Result<ExitReason>
             }
         }
 
-        // Whole-library sweep (~60 s): one Steady reconcile pass. The
-        // pass' own verdicts queue the pulls/publishes it discovers;
-        // `registered`/pull sids are the B-probe's inputs.
-        if now >= next_sweep {
-            next_sweep = now + cfg.sweep_interval;
-            // Periodic sweeps are NEVER armed — the mass-absent guard
-            // bypass belongs to explicit `sync --confirm-delete` alone.
+        // The daily convergence tick (~24 h): one cleanup-only
+        // reconcile pass over fresh manifest evidence (RFC-0003
+        // §13.1) — death rows 11/18/20/27 execute, nothing else. Fresh
+        // presence evidence is mandatory: a failing B yields Snapshot(None)
+        // inside the pass, fail-closed by construction.
+        if now >= next_manifest {
+            next_manifest = now + cfg.manifest_interval;
             pool.enqueue(Work::Reconcile {
                 names: vec![],
-                armed: false,
+                manifest: true,
+                cleanup_only: true,
             });
         }
 
@@ -441,12 +400,30 @@ mod tests {
                             Ok(n) => request.extend_from_slice(&buf[..n]),
                         }
                     }
-                    hits.fetch_add(1, AOrd::SeqCst);
-                    let body = serde_json::json!({
-                        "ok": true, "state": "unchanged",
-                        "nextCursor": "zpc1.0.00000000000000000000000000000000"
-                    })
-                    .to_string();
+                    // Only session-traffic requests count as polling
+                    // hits: the boot/daily manifest fetch is a store
+                    // endpoint and must not read as a pull poll.
+                    let line = std::str::from_utf8(&request)
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if line.contains("/store/sessions/") {
+                        hits.fetch_add(1, AOrd::SeqCst);
+                    }
+                    let body = if line.contains("/v1/store/manifest") {
+                        serde_json::json!({
+                            "version": 1, "generatedAt": "t", "sessions": ["s9"]
+                        })
+                        .to_string()
+                    } else {
+                        serde_json::json!({
+                            "ok": true, "state": "unchanged",
+                            "nextCursor": "zpc1.0.00000000000000000000000000000000"
+                        })
+                        .to_string()
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -466,7 +443,10 @@ mod tests {
         DaemonConfig {
             journal_poll: Duration::from_millis(5),
             active_interval: Duration::from_millis(10),
-            sweep_interval: Duration::from_millis(30),
+            // Long enough that the daily tick never fires inside a test:
+            // fast_cfg exists to exercise the journal/active paths, and a
+            // 30 ms reconcile barrier would starve every pull under test.
+            manifest_interval: Duration::from_secs(3600),
             heartbeat_max_round: Duration::from_secs(30),
             active_ttl: Duration::from_secs(600),
             stop_grace: Duration::from_millis(300),
@@ -475,10 +455,7 @@ mod tests {
     }
 
     fn unknown_parts() -> ExecParts {
-        ExecParts {
-            b_probe: Some(Arc::new(|_| BProbe::Unknown)),
-            ..Default::default()
-        }
+        ExecParts::default()
     }
 
     // The daemon exits Stopped when `zonepaird stop`'s marker lands.
@@ -735,7 +712,6 @@ mod tests {
         let mirror = tmp("t807");
         let parts = ExecParts {
             base: Some(base),
-            b_probe: Some(Arc::new(|_| BProbe::Unknown)),
             ..Default::default()
         };
         let booted = startup::boot(&mirror, parts, Duration::ZERO).unwrap().unwrap();

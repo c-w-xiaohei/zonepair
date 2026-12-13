@@ -162,10 +162,78 @@ pub async fn run_pull(ctx: &ExecCtx, sid: &str, force_reset: bool) -> TaskOutcom
                 return TaskOutcome::Done;
             }
             api::sync::ChangesReply::Missing => {
-                // §6.3: 404 does NOT consume `pullPending` — the intent
-                // persists until B produces the file; reconcile classifies
-                // the session meantime.
-                return TaskOutcome::Pending("B 404 — intent conserved".into());
+                // The 404 split (RFC-0001-sync-protocol §12.2 /
+                // RFC-0003-zonepaird §13.4): the executor itself is
+                // positive evidence B lacks the session — a per-sid
+                // Absent answer no manifest pass needs to repeat.
+                //
+                // - task/registered present → Pending: publish/expectation
+                //   semantics own the record; deletion must never win
+                //   against user intent, and the 404 is transient noise
+                //   for a task in flight.
+                // - bare `pull` (no task, no registered) → immediate
+                //   Purge: row 18's exact shape, executed file-first
+                //   through the SAME sequence reconcile uses — never a
+                //   duplicated deletion path. `pullPending` cannot
+                //   requeue what no longer exists: the pull intent's
+                //   session is gone, so the debt dies with the victim
+                //   (§13.4 — the mirror already reflects B's answer).
+                // - anything else (pullPending-only zombie, absent
+                //   record) → Pending unchanged: only pull records
+                //   produce pull work, and the zombie's reap belongs to
+                //   the daily manifest pass.
+                let shape = ctx.shared.with_state(|st| {
+                    st.sessions.get(sid).map(|r| {
+                        (
+                            r.task.is_some() || r.registered.is_some(),
+                            r.pull.is_some(),
+                            r.pull.as_ref().map(|p| p.file.clone()),
+                        )
+                    })
+                });
+                match shape {
+                    Some((true, _, _)) => {
+                        // §6.3: 404 does NOT consume `pullPending` — the
+                        // intent persists until B produces the file.
+                        return TaskOutcome::Pending("B 404 — intent conserved".into());
+                    }
+                    Some((false, true, file)) => {
+                        let path = file
+                            .map(|f| ctx.shared.mirror.join(f))
+                            .unwrap_or_else(|| ctx.shared.mirror.join(&rel));
+                        let mut store = ctx.shared.clone();
+                        match reconcile::purge_one_file_first(
+                            &mut store, &ctx.shared.sync_dir, sid, &path,
+                        ) {
+                            Ok(reconcile::PurgeOutcome::Purged) => {
+                                eprintln!(
+                                    "zonepaird: pull {sid}: B 404 — purged immediately (row 18 mirror)"
+                                );
+                                return TaskOutcome::Done;
+                            }
+                            Ok(reconcile::PurgeOutcome::Spared) => {
+                                // In-lock re-validation spared it: a
+                                // mid-flight task/tombstone outranks the
+                                // death verdict — the record that won is
+                                // user intent, so the pull ends here.
+                                return TaskOutcome::Done;
+                            }
+                            Ok(reconcile::PurgeOutcome::FileError(e)) => {
+                                // The file refused to die: the record
+                                // MUST survive (never orphan live bytes),
+                                // so the pull retries into the next
+                                // round — reconcile converges the shape.
+                                return TaskOutcome::Retry(format!("B 404 purge: {e}"));
+                            }
+                            Err(e) => {
+                                return TaskOutcome::Retry(format!("B 404 purge commit: {e:#}"));
+                            }
+                        }
+                    }
+                    _ => {
+                        return TaskOutcome::Pending("B 404 — intent conserved".into());
+                    }
+                }
             }
             api::sync::ChangesReply::Unsupported => {
                 return TaskOutcome::Degraded("unsupported".into());
@@ -480,6 +548,131 @@ mod tests {
         assert!(matches!(outcome, TaskOutcome::Pending(_)), "{outcome:?}");
         assert!(shared.with_state(|st| st.sessions["s1"].pull_pending.is_some()),
             "404 must not consume pullPending");
+        finish_server(server, &seen).await;
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // The §12.2/§13.4 404 split: a bare `pull` record (no task, no
+    // registered) hitting 404 is per-sid Absent evidence discovered by
+    // the executor itself — the victim is purged IMMEDIATELY through
+    // the same file-first sequence reconcile's row 18 uses: file gone,
+    // record gone, pullPending dead with it, outcome Done.
+    #[tokio::test]
+    async fn pull_404_bare_pull_record_purges_immediately() {
+        let script = vec![vec![Scripted::Reply(http_json(
+            404,
+            &json!({"ok": false, "error": "nope", "code": "missing"}).to_string(),
+        ))]];
+        let (base, seen, server) = serve_script(script).await;
+        let (mirror, shared) = setup("p404-purge");
+        write_file(&mirror, "projects/lab/s1.jsonl", b"{\"a\":1}\n");
+        shared
+            .commit_state(|st| {
+                st.sessions.insert(
+                    "s1".into(),
+                    SessionRecord {
+                        pull: Some(Pull {
+                            cursor: "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                            file: "projects/lab/s1.jsonl".into(),
+                        }),
+                        pull_pending: Some(state::PullPending {
+                            target: "latest".into(),
+                            enqueued_at: "t".into(),
+                        record: None,
+                        }),
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        let ctx = ctx_with(&base, &shared);
+        let outcome = run_pull(&ctx, "s1", false).await;
+        assert_eq!(outcome, TaskOutcome::Done, "{outcome:?}");
+        assert!(
+            !mirror.join("projects/lab/s1.jsonl").exists(),
+            "the victim's file dies in the same round"
+        );
+        assert!(
+            shared.with_state(|st| !st.sessions.contains_key("s1")),
+            "the record is purged — pullPending cannot requeue it"
+        );
+        finish_server(server, &seen).await;
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // …but a task riding along NEVER purges on 404: publish semantics
+    // own the record, deletion must not win — the intent is conserved
+    // exactly as the pre-split behavior, and file+record survive.
+    #[tokio::test]
+    async fn pull_404_task_record_pends_and_survives() {
+        let script = vec![vec![Scripted::Reply(http_json(
+            404,
+            &json!({"ok": false, "error": "nope", "code": "missing"}).to_string(),
+        ))]];
+        let (base, seen, server) = serve_script(script).await;
+        let (mirror, shared) = setup("p404-task");
+        write_file(&mirror, "projects/lab/s1.jsonl", b"{\"a\":1}\n");
+        shared
+            .commit_state(|st| {
+                st.sessions.insert(
+                    "s1".into(),
+                    SessionRecord {
+                        task: Some(crate::sync::persist::state::Task {
+                            file: "projects/lab/s1.jsonl".into(),
+                            phase: state::Phase::Validated,
+                            first_seen: "t".into(),
+                            enqueued_at: "t".into(),
+                            last_error: None,
+                        }),
+                        pull: Some(Pull {
+                            cursor: "zpc1.7.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                            file: "projects/lab/s1.jsonl".into(),
+                        }),
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        let ctx = ctx_with(&base, &shared);
+        let outcome = run_pull(&ctx, "s1", false).await;
+        assert!(matches!(outcome, TaskOutcome::Pending(_)), "{outcome:?}");
+        assert!(mirror.join("projects/lab/s1.jsonl").exists());
+        assert!(shared.with_state(|st| st.sessions["s1"].pull.is_some()));
+        finish_server(server, &seen).await;
+        std::fs::remove_dir_all(&mirror).unwrap();
+    }
+
+    // A pullPending-only zombie (no pull record) is not pull-work-shaped
+    // for deletion: it pends unchanged — its reap belongs to the daily
+    // manifest pass (row 27), never to the executor.
+    #[tokio::test]
+    async fn pull_404_zombie_record_pends_for_the_daily_pass() {
+        let script = vec![vec![Scripted::Reply(http_json(
+            404,
+            &json!({"ok": false, "error": "nope", "code": "missing"}).to_string(),
+        ))]];
+        let (base, seen, server) = serve_script(script).await;
+        let (mirror, shared) = setup("p404-zombie");
+        shared
+            .commit_state(|st| {
+                st.sessions.insert(
+                    "s1".into(),
+                    SessionRecord {
+                        pull_pending: Some(state::PullPending {
+                            target: "latest".into(),
+                            enqueued_at: "t".into(),
+                        record: None,
+                        }),
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        let ctx = ctx_with(&base, &shared);
+        let outcome = run_pull(&ctx, "s1", false).await;
+        assert!(matches!(outcome, TaskOutcome::Pending(_)), "{outcome:?}");
+        assert!(shared.with_state(|st| st.sessions.contains_key("s1")),
+            "the zombie survives — the daily pass owns its reap");
         finish_server(server, &seen).await;
         std::fs::remove_dir_all(&mirror).unwrap();
     }

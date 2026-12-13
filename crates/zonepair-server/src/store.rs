@@ -24,8 +24,7 @@ use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use zonepair_proto::cursor::prefix_hash;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -88,6 +87,120 @@ const FP_CACHE_CAP: usize = 256;
 /// Chunk size for `pread` loops.
 const PREAD_CHUNK: usize = 64 * 1024;
 
+/// Delta-log retention (RFC-0004-b-endpoints §12.1/§12.3): a `since` older
+/// than this window falls back to a full snapshot.
+const DELTA_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// Server-owned metadata directory under the store root. The scan skips it
+/// so the manifest cache can never index itself (RFC-0004-b-endpoints §12.3).
+const META_DIR: &str = ".zonepair";
+
+/// One versioned membership change in the manifest delta log.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DeltaEvent {
+    /// The manifest version this event produced.
+    version: u64,
+    /// Unix seconds when the event was recorded.
+    at: i64,
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+/// Persisted shape of `<root>/.zonepair/manifest.json`. The file is a pure
+/// cache — the directory tree is the truth and a missing/corrupt file simply
+/// means the next startup rebuilds from one full scan (RFC-0004-b-endpoints §12.3).
+/// Its role is delta continuity: the version counter and the retained window
+/// survive a restart, so converged clients are not forced into full resyncs.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ManifestDisk {
+    version: u64,
+    /// Unix seconds.
+    generated_at: i64,
+    /// sid → winning path, persisted for debuggability; the startup scan
+    /// always re-derives it from the tree.
+    sessions: HashMap<String, PathBuf>,
+    delta: Vec<DeltaEvent>,
+}
+
+/// RFC-0004-b-endpoints §12.2: the single sid→path index every locate consumer
+/// reads. `sessions` holds the newest-mtime winner per session id; `version`
+/// increments once per membership change; `delta` is the bounded (30-day)
+/// added/removed log the manifest endpoint diffs against.
+struct Manifest {
+    sessions: HashMap<String, PathBuf>,
+    version: u64,
+    /// Unix seconds of the last scan/mutation.
+    generated_at: i64,
+    delta: VecDeque<DeltaEvent>,
+    retention: std::time::Duration,
+}
+
+impl Manifest {
+    fn empty(retention: std::time::Duration) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            version: 0,
+            generated_at: now_unix(),
+            delta: VecDeque::new(),
+            retention,
+        }
+    }
+
+    /// Drop delta events older than the retention window. `since` values
+    /// inside a pruned gap lose coverage and fall back to full (§12.1).
+    fn prune(&mut self) {
+        let cutoff = now_unix() - self.retention.as_secs() as i64;
+        while let Some(front) = self.delta.front() {
+            if front.at <= cutoff {
+                self.delta.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// One versioned mutation: version++, delta append, prune. Callers hold
+    /// the write lock for write-path mutations; discovery inserts (external
+    /// files found by a freshness rescan) serialize on the manifest mutex
+    /// alone — a lost race against a concurrent delete is converged by the
+    /// next scan/rebuild, never by guessing here.
+    fn record(&mut self, added: Vec<String>, removed: Vec<String>) {
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        self.version += 1;
+        self.generated_at = now_unix();
+        self.delta.push_back(DeltaEvent {
+            version: self.version,
+            at: now_unix(),
+            added,
+            removed,
+        });
+        self.prune();
+    }
+}
+
+/// What `Store::manifest` answers for a `since` (RFC-0001-sync-protocol §12.1).
+/// The wire shapes are exact: full is `version`/`generatedAt`/`sessions`,
+/// delta is `version`/`added`/`removed`, unchanged is `version`/`unchanged`.
+#[derive(Debug)]
+pub enum ManifestView {
+    Full {
+        version: u64,
+        /// RFC3339 UTC, second precision.
+        generated_at: String,
+        sessions: Vec<String>,
+    },
+    Delta {
+        version: u64,
+        added: Vec<String>,
+        removed: Vec<String>,
+    },
+    Unchanged {
+        version: u64,
+    },
+}
+
 pub struct Store {
     root: PathBuf,
     /// Global write lock (merge/fork/delete, and publish's check-and-create).
@@ -99,6 +212,10 @@ pub struct Store {
     /// ever held for lookup/insert — never across file IO, so one slow
     /// recompute cannot stall every other session's cache path (§6.3).
     fp: Mutex<FpCache>,
+    /// The sid→path manifest index (RFC-0004-b-endpoints §12.2). Never held across
+    /// file IO: lookups copy the path out and the mutation critical sections
+    /// are pure memory plus one atomic cache persist.
+    manifest: Mutex<Manifest>,
 }
 
 pub struct ForkOut {
@@ -111,6 +228,17 @@ pub struct ForkOut {
 pub struct MergeOut {
     pub added: usize,
     pub total: usize,
+}
+
+/// Outcome of one GC pass (RFC-0004-b-endpoints §12.4). `errors` counts per-session
+/// IO failures — counted, never fatal; `skipped_unresolved` means a live
+/// `Latest` child aborted the whole pass before anything was evaluated.
+#[derive(Debug)]
+pub struct GcReport {
+    pub deleted: usize,
+    pub skipped_active: usize,
+    pub skipped_unresolved: bool,
+    pub errors: usize,
 }
 
 /// `fstat` snapshot of an open session file (RFC-0004-b-endpoints §7.2).
@@ -225,12 +353,69 @@ impl FpCache {
 }
 
 impl Store {
-    pub fn new(root: PathBuf) -> Self {
-        Self {
+    /// Build the store and its manifest from one full strict scan
+    /// (RFC-0004-b-endpoints §12.3 startup). An unreadable directory anywhere in the
+    /// tree fails construction — a partial scan must never become a manifest.
+    /// The persisted cache is then diffed against the scan: unchanged trees
+    /// keep their version and delta window, changed trees record the diff as
+    /// one versioned event.
+    pub fn new(root: PathBuf) -> Result<Self> {
+        Self::new_with_delta_retention(root, DELTA_RETENTION)
+    }
+
+    /// Constructor with a configurable delta-retention window — exists so the
+    /// retention fallback is testable without waiting 30 days. Production
+    /// uses `Store::new` (RFC-0004-b-endpoints §12.3's 30 days).
+    #[doc(hidden)]
+    pub fn new_with_delta_retention(
+        root: PathBuf,
+        retention: std::time::Duration,
+    ) -> Result<Self> {
+        // Fail-fast by design: a missing or unreadable store root is a
+        // startup configuration error (the production container mounts it).
+        // Serving an empty store would silently write sessions into the
+        // wrong filesystem — refusing to start is the only honest answer.
+        let scanned = scan_tree(&root, None)?;
+        let disk = load_manifest(&root);
+        let mut manifest = Manifest::empty(retention);
+        let had_cache = disk.is_some();
+        // The cached membership the startup scan is diffed against — a
+        // reloaded cache keeps its version when the tree is unchanged and
+        // records exactly one diff event otherwise.
+        let cached: HashSet<String> = disk
+            .as_ref()
+            .map(|d| d.sessions.keys().cloned().collect())
+            .unwrap_or_default();
+        if let Some(disk) = disk {
+            manifest.version = disk.version;
+            manifest.generated_at = disk.generated_at;
+            manifest.delta = disk.delta.into_iter().collect();
+        }
+        manifest.sessions = scanned;
+
+        // A first boot has no cache: the initial population is version 1
+        // without a delta event — there is no client a pre-start window
+        // could meaningfully serve.
+        let current: HashSet<String> = manifest.sessions.keys().cloned().collect();
+        if had_cache {
+            let added: Vec<String> = current.difference(&cached).cloned().collect();
+            let removed: Vec<String> = cached.difference(&current).cloned().collect();
+            if !added.is_empty() || !removed.is_empty() {
+                manifest.record(added, removed);
+            }
+        } else {
+            manifest.version = manifest.version.max(1);
+        }
+        manifest.prune();
+
+        let store = Self {
             root,
             lock: Mutex::new(()),
             fp: Mutex::new(FpCache::default()),
-        }
+            manifest: Mutex::new(manifest),
+        };
+        store.persist_manifest();
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -251,67 +436,477 @@ impl Store {
         Ok(())
     }
 
-    /// Exact-name recursive scan for `<session>.jsonl` under the root,
-    /// returning every regular-file hit ordered so `hits[0]` is the winner
-    /// every consumer takes: lexicographic by path, then — when more than
-    /// one hit exists — re-ranked by newest mtime (path order is only the
-    /// tie-break; a hit whose metadata fails, e.g. deleted mid-scan, sorts
-    /// last).
+    /// RFC-0004-b-endpoints §12.2: resolve a session id to its path through the
+    /// manifest — O(1) on a hit. A hit whose file vanished externally (the
+    /// §12.3 freshness case) falls through to one targeted strict rescan, so
+    /// claude's direct writes — which bypass every server write path — are
+    /// discovered instead of answered stale. The rescan's outcome is written
+    /// back honestly: a winner at a DIFFERENT path re-points the entry
+    /// (membership-neutral, no version bump — same cache-refresh arm as
+    /// `rebuild`); no winner at all drops the stale entry as a versioned
+    /// removal, since the file verifiably does not exist anywhere in the
+    /// tree right now. A sid that reappears later is discovered by the next
+    /// miss-rescan and re-added — the cache model permits the flap.
+    fn resolve(&self, session: &str) -> Result<Option<PathBuf>> {
+        Self::validate_sid(session)?;
+        let indexed = self.manifest.lock().sessions.get(session).cloned();
+        if let Some(path) = &indexed {
+            if fs::metadata(path).is_ok() {
+                return Ok(Some(path.clone()));
+            }
+        }
+        let winner = scan_tree(&self.root, Some(session))?.remove(session);
+        match (indexed, winner) {
+            (_, Some(path)) => {
+                let mut manifest = self.manifest.lock();
+                match manifest.sessions.get(session) {
+                    // Fresh discovery: a versioned add.
+                    None => {
+                        manifest.sessions.insert(session.to_string(), path.clone());
+                        manifest.record(vec![session.to_string()], Vec::new());
+                        drop(manifest);
+                        self.persist_manifest();
+                    }
+                    // Re-pointing a stale entry at the surviving/relocated
+                    // winner: membership never changed, so no version bump —
+                    // but the corrected path is persisted for debuggability.
+                    Some(indexed_path) if *indexed_path != path => {
+                        manifest.sessions.insert(session.to_string(), path.clone());
+                        drop(manifest);
+                        self.persist_manifest();
+                    }
+                    Some(_) => {}
+                }
+                Ok(Some(path))
+            }
+            // The indexed file is gone AND the strict scan found no copy of
+            // this sid anywhere: presence itself is gone, so the entry drops
+            // as a versioned removal — `list` must not keep advertising a
+            // session the tree does not have.
+            (Some(stale), None) => {
+                self.manifest_remove_if_stale(session, &stale);
+                Ok(None)
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Test-only hook: record a delta event with a controlled timestamp so
+    /// the retention window's partial-pruning behavior is exercisable
+    /// without waiting. Membership effects are bypassed — this drives the
+    /// version/delta machinery only.
+    #[doc(hidden)]
+    pub fn record_at_for_test(&self, added: Vec<String>, removed: Vec<String>, at: i64) {
+        let mut manifest = self.manifest.lock();
+        manifest.version += 1;
+        let version = manifest.version;
+        manifest.delta.push_back(DeltaEvent {
+            version,
+            at,
+            added,
+            removed,
+        });
+        manifest.prune();
+    }
+
+    /// RFC-0004-b-endpoints §12.3 periodic rebuild: one strict scan diffed into the
+    /// manifest as a single versioned event. The diff apply runs under the
+    /// write lock so no server write can interleave with it; entries the
+    /// scan missed are re-verified by metadata AT APPLY TIME before being
+    /// removed, so a write that landed between scan and apply is never
+    /// evicted by stale scan state. An external writer racing inside that
+    /// window can still lose an entry — the next scan re-adds it, which is
+    /// the convergence the manifest is allowed to lean on (it is a cache;
+    /// the tree is truth).
     ///
-    /// `DirEntry::file_type` does not follow symlinks, so symlinked
-    /// directories are never descended (a self-referencing link cannot loop
-    /// us) and symlinks named like a session file never match — only regular
-    /// files answer (§4.2). Crash-residue `*.tmp.*`/`*.zp*` staging names can
-    /// never equal the exact target name, so they need no explicit filter
-    /// here; `list` applies the glob filter on its own stem collection.
-    ///
-    /// Duplicate `<sid>.jsonl` files under different subtrees are an
-    /// abnormal-but-real state (§4.2): claude writes one `<sid>.jsonl` per
-    /// cwd-mangled project dir, so resuming the same session from a second
-    /// directory leaves same-sid files in two dirs — the live copy is the
-    /// one still being appended, hence the newest mtime wins.
-    fn scan(&self, session: &str) -> Vec<PathBuf> {
-        let target = OsString::from(format!("{session}.jsonl"));
-        let mut hits = Vec::new();
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
+    /// Content-only rewrites and winner-path changes are not membership
+    /// events: the path is refreshed silently, the version untouched.
+    /// RFC-0004-b-endpoints §12.4, with `now` injected so the strictly-greater
+    /// idle boundary is testable. See `gc` for the semantics.
+    #[doc(hidden)]
+    pub fn gc_at(
+        &self,
+        now: std::time::SystemTime,
+        idle: std::time::Duration,
+        active: &crate::active::ActiveSessions,
+    ) -> Result<GcReport> {
+        // One strict scan refreshes the index first — a `read_dir` failure
+        // aborts the whole run with Err, because a partial tree must never
+        // drive a deletion pass.
+        let scanned = scan_tree(&self.root, None)?;
+        self.apply_scan_diff(scanned);
+
+        // Any live `Latest` child can be writing an existing idle session we
+        // cannot name, so no mtime evidence is safe: abort the entire pass.
+        if active.has_unresolved() {
+            return Ok(GcReport {
+                deleted: 0,
+                skipped_active: 0,
+                skipped_unresolved: true,
+                errors: 0,
+            });
+        }
+
+        let candidates: Vec<(String, PathBuf)> = self
+            .manifest
+            .lock()
+            .sessions
+            .iter()
+            .map(|(sid, path)| (sid.clone(), path.clone()))
+            .collect();
+
+        let mut report = GcReport {
+            deleted: 0,
+            skipped_active: 0,
+            skipped_unresolved: false,
+            errors: 0,
+        };
+        // Every sid this run wants out of the manifest — deletions and
+        // stale-entry self-heals alike — consolidated into ONE versioned
+        // event at the end.
+        let mut gone_sids: Vec<String> = Vec::new();
+
+        for (sid, path) in candidates {
+            if active.contains(&sid) {
+                report.skipped_active += 1;
+                continue;
+            }
+            // Cheap pre-check outside the lock; the authoritative re-check
+            // happens inside it. A candidate that fails the pre-check never
+            // costs the lock at all.
+            match idle_exceeds(&path, now, idle) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(GcIdleError::Missing) => {
+                    // The manifest entry points at a file the tree no longer
+                    // has: self-heal — nothing to delete, but the stale
+                    // entry must go.
+                    gone_sids.push(sid);
                     continue;
-                };
-                if ft.is_dir() {
-                    stack.push(entry.path());
-                } else if ft.is_file() && entry.file_name() == target {
-                    hits.push(entry.path());
+                }
+                Err(GcIdleError::Io) => {
+                    report.errors += 1;
+                    continue;
+                }
+            }
+
+            // Per-candidate write lock — never across the loop. The first
+            // run against a long-lived store deletes thousands of sessions;
+            // holding the lock for the whole pass would freeze every turn
+            // for minutes. Each candidate pays the re-stat inside the lock
+            // so a concurrent publish/merge/claude-append between the
+            // pre-check and here re-evaluates freshness on current evidence.
+            enum Outcome {
+                Deleted,
+                Kept,
+                Missing,
+                Error,
+            }
+            let outcome = {
+                let _guard = self.lock.lock();
+                if active.contains(&sid) {
+                    Outcome::Kept
+                } else {
+                    // The entry may have been re-pointed since the candidate
+                    // snapshot; re-resolve through the index.
+                    let current = self.manifest.lock().sessions.get(&sid).cloned();
+                    match current {
+                        None => Outcome::Missing,
+                        Some(path) => match idle_exceeds(&path, now, idle) {
+                            Ok(false) => Outcome::Kept,
+                            Err(GcIdleError::Missing) => Outcome::Missing,
+                            Err(GcIdleError::Io) => Outcome::Error,
+                            Ok(true) => {
+                                // File first, then the sibling <sid>/ dir —
+                                // the crash window leaves at most a dir
+                                // residue, which the next pass re-evaluates.
+                                // A file already gone counts as deleted: the
+                                // goal state (no file) is reached either way.
+                                let file_gone = match fs::remove_file(&path) {
+                                    Ok(()) => true,
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                                    Err(_) => false,
+                                };
+                                if !file_gone {
+                                    Outcome::Error
+                                } else {
+                                    let dir = path.with_file_name(&sid);
+                                    if dir.is_dir() && fs::remove_dir_all(&dir).is_err() {
+                                        report.errors += 1;
+                                    }
+                                    Outcome::Deleted
+                                }
+                            }
+                        },
+                    }
+                }
+            };
+            match outcome {
+                Outcome::Deleted => {
+                    report.deleted += 1;
+                    gone_sids.push(sid);
+                }
+                Outcome::Missing => {
+                    // Vanished underneath us: same self-heal as the
+                    // pre-check path.
+                    gone_sids.push(sid);
+                }
+                Outcome::Error => report.errors += 1,
+                Outcome::Kept => {}
+            }
+        }
+
+        // Consolidated manifest update under the write lock: ONE versioned
+        // event for the run. Each sid is re-verified absent at apply time —
+        // a concurrent publish/merge/claude write that recreated the file
+        // between our delete and now means presence, and presence always
+        // trumps the deletion record (the tree is truth).
+        if !gone_sids.is_empty() {
+            let _guard = self.lock.lock();
+            let mut removed: Vec<String> = Vec::new();
+            {
+                let mut manifest = self.manifest.lock();
+                for sid in gone_sids {
+                    let Some(indexed) = manifest.sessions.get(&sid).cloned() else {
+                        continue; // already out — nothing to record
+                    };
+                    if fs::metadata(&indexed).is_ok() {
+                        continue; // file is back; presence wins
+                    }
+                    manifest.sessions.remove(&sid);
+                    removed.push(sid);
+                }
+                if !removed.is_empty() {
+                    manifest.record(Vec::new(), removed);
+                }
+            }
+            self.persist_manifest();
+        }
+        Ok(report)
+    }
+
+    /// RFC-0004-b-endpoints §12.4 daily GC: delete every session idle strictly
+    /// longer than `idle` — idle measured as `now - max(<sid>.jsonl mtime,
+    /// <sid>/ dir mtime)` — skipping sessions a live claude child can touch
+    /// and aborting wholesale while any `Latest` child lives. Errors are
+    /// counted, never fatal; the tree is truth and the manifest is healed
+    /// along the way.
+    pub fn gc(
+        &self,
+        idle: std::time::Duration,
+        active: &crate::active::ActiveSessions,
+    ) -> Result<GcReport> {
+        self.gc_at(std::time::SystemTime::now(), idle, active)
+    }
+
+    /// The scan-diff half of `rebuild`, shared with the GC's refresh pass:
+    /// caller supplies the strict scan result, the diff applies under the
+    /// write lock, apply-time absence re-verification included. Synchronous
+    /// because everything inside is blocking filesystem work already.
+    fn apply_scan_diff(&self, scanned: HashMap<String, PathBuf>) {
+        let _guard = self.lock.lock();
+        let mut added: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        {
+            let mut manifest = self.manifest.lock();
+            for (sid, path) in &scanned {
+                match manifest.sessions.get(sid) {
+                    None => {
+                        manifest.sessions.insert(sid.clone(), path.clone());
+                        added.push(sid.clone());
+                    }
+                    Some(existing) if existing != path => {
+                        manifest.sessions.insert(sid.clone(), path.clone());
+                    }
+                    Some(_) => {}
+                }
+            }
+            let stale: Vec<String> = manifest
+                .sessions
+                .keys()
+                .filter(|sid| !scanned.contains_key(*sid))
+                .cloned()
+                .collect();
+            for sid in stale {
+                // Re-verify at apply time: a file that exists NOW — however
+                // it got there — is not removable evidence.
+                let gone = manifest
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|path| fs::metadata(path).is_err());
+                if gone {
+                    manifest.sessions.remove(&sid);
+                    removed.push(sid);
+                }
+            }
+            if !added.is_empty() || !removed.is_empty() {
+                manifest.record(added, removed);
+            }
+        }
+        self.persist_manifest();
+    }
+
+    #[doc(hidden)]
+    pub async fn rebuild(&self) -> Result<()> {
+        let scanned = scan_tree(&self.root, None)?;
+        self.apply_scan_diff(scanned);
+        Ok(())
+    }
+
+    /// The manifest answer for a `since` version (RFC-0001-sync-protocol §12.1).
+    /// `None`/unparseable-at-the-edge is handled by the caller passing None —
+    /// an unknown or too-old `since` always falls back to a full snapshot,
+    /// never a partial delta.
+    #[doc(hidden)]
+    pub fn manifest(&self, since: Option<u64>) -> ManifestView {
+        let mut manifest = self.manifest.lock();
+        manifest.prune();
+        let version = manifest.version;
+        match since {
+            Some(s) if s == version => ManifestView::Unchanged { version },
+            Some(s) if s < version && delta_covers(&manifest, s) => {
+                // Aggregate the window as a membership diff relative to
+                // `since`. Per sid, the FIRST op inside the window tells
+                // the state at `since` (an add means the client did not
+                // have it, a remove means it did), and the LAST op tells
+                // the state now. The sid belongs in the delta exactly when
+                // the two ends differ: add→remove or remove→add is no net
+                // change for that client.
+                #[derive(Clone, Copy, PartialEq)]
+                enum Op {
+                    Add,
+                    Remove,
+                }
+                let mut first: HashMap<&str, Op> = HashMap::new();
+                let mut last: HashMap<&str, Op> = HashMap::new();
+                for event in manifest.delta.iter().filter(|e| e.version > s) {
+                    for sid in &event.added {
+                        first.entry(sid.as_str()).or_insert(Op::Add);
+                        last.insert(sid.as_str(), Op::Add);
+                    }
+                    for sid in &event.removed {
+                        first.entry(sid.as_str()).or_insert(Op::Remove);
+                        last.insert(sid.as_str(), Op::Remove);
+                    }
+                }
+                let mut added: Vec<String> = Vec::new();
+                let mut removed: Vec<String> = Vec::new();
+                for (sid, first_op) in &first {
+                    match (first_op, last[sid]) {
+                        // absent at `since` (first op was the add), present
+                        // now → the client must learn it as added.
+                        (Op::Add, Op::Add) => added.push((*sid).to_string()),
+                        // present at `since`, absent now → removed.
+                        (Op::Remove, Op::Remove) => removed.push((*sid).to_string()),
+                        // add→remove or remove→add: the two ends match, no
+                        // net change for this client.
+                        _ => {}
+                    }
+                }
+                added.sort();
+                removed.sort();
+                ManifestView::Delta { version, added, removed }
+            }
+            _ => {
+                let mut sessions: Vec<String> = manifest.sessions.keys().cloned().collect();
+                sessions.sort();
+                ManifestView::Full {
+                    version,
+                    generated_at: rfc3339_utc(manifest.generated_at),
+                    sessions,
                 }
             }
         }
-        hits.sort();
-        if hits.len() > 1 {
-            // Newest mtime wins; the pre-sort's lexicographic path order is
-            // the tie-break, and a hit whose metadata fails (deleted
-            // mid-scan) sorts last — None < Some(_).
-            let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
-            hits.sort_by(|a, b| mtime(b).cmp(&mtime(a)).then_with(|| a.cmp(b)));
-            eprintln!(
-                "store: duplicate {session}.jsonl hits; using newest-mtime winner {}",
-                hits[0].display()
-            );
+    }
+
+    /// Persist the manifest under `<root>/.zonepair/manifest.json` with the
+    /// same temp+rename+dir-fsync discipline as session writes
+    /// (RFC-0004-b-endpoints §12.3). Best-effort: the file is a rebuildable cache,
+    /// so a persist failure (read-only root) is a warn, never a write-path
+    /// error — the directory tree remains the truth either way.
+    fn persist_manifest(&self) {
+        let manifest = self.manifest.lock();
+        let disk = ManifestDisk {
+            version: manifest.version,
+            generated_at: manifest.generated_at,
+            sessions: manifest.sessions.clone(),
+            delta: manifest.delta.iter().cloned().collect(),
+        };
+        drop(manifest);
+        let result = (|| -> Result<()> {
+            let dir = self.root.join(META_DIR);
+            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            let target = dir.join("manifest.json");
+            let tmp = dir.join(tmp_name("manifest.json"));
+            let result = (|| -> Result<()> {
+                let body = serde_json::to_vec(&disk).context("serializing manifest")?;
+                write_tmp(&tmp, &body)?;
+                fs::rename(&tmp, &target)
+                    .with_context(|| format!("renaming {}", tmp.display()))?;
+                fsync_dir(&dir)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            result
+        })();
+        if let Err(e) = result {
+            eprintln!("store: manifest cache persist failed (rebuildable, continuing): {e:#}");
         }
-        hits
     }
 
-    fn find_sync(&self, session: &str) -> Option<PathBuf> {
-        self.scan(session).into_iter().next()
+    /// Record a write-path add. Must be called from inside the write lock —
+    /// every caller is one of merge/fork/delete/publish_create. A same-sid
+    /// same-path rewrite is membership-neutral and changes nothing; a sid
+    /// already indexed at a DIFFERENT path is re-pointed (the write just
+    /// proved where the file actually lives — e.g. merge creating a fresh
+    /// copy after the indexed winner was deleted externally), still without
+    /// a version bump, since membership never changed.
+    fn manifest_add(&self, sid: &str, path: PathBuf) {
+        let mut manifest = self.manifest.lock();
+        match manifest.sessions.get(sid) {
+            Some(existing) if *existing == path => return,
+            Some(_) => {
+                manifest.sessions.insert(sid.to_string(), path);
+                drop(manifest);
+                self.persist_manifest();
+                return;
+            }
+            None => {}
+        }
+        manifest.sessions.insert(sid.to_string(), path);
+        manifest.record(vec![sid.to_string()], Vec::new());
+        drop(manifest);
+        self.persist_manifest();
     }
 
-    fn require(&self, session: &str) -> Result<PathBuf> {
-        self.find_sync(session)
-            .with_context(|| format!("session {session} not found under {}", self.root.display()))
+    /// Drop an entry only when the index still points at the exact stale
+    /// path this caller observed — a concurrent write-path add or discovery
+    /// that already re-pointed/re-created the sid must not be clobbered by
+    /// an older scan's verdict. Otherwise identical to `manifest_remove`.
+    fn manifest_remove_if_stale(&self, sid: &str, stale_path: &Path) {
+        let mut manifest = self.manifest.lock();
+        match manifest.sessions.get(sid) {
+            Some(current) if current == stale_path => {}
+            _ => return, // re-pointed or already removed — nothing to drop
+        }
+        manifest.sessions.remove(sid);
+        manifest.record(Vec::new(), vec![sid.to_string()]);
+        drop(manifest);
+        self.persist_manifest();
+    }
+
+    /// Record a write-path removal — same write-lock discipline as
+    /// `manifest_add`. Removing a sid the index never had is a no-op (no
+    /// phantom version bump).
+    fn manifest_remove(&self, sid: &str) {
+        let mut manifest = self.manifest.lock();
+        if manifest.sessions.remove(sid).is_none() {
+            return;
+        }
+        manifest.record(Vec::new(), vec![sid.to_string()]);
+        drop(manifest);
+        self.persist_manifest();
     }
 
     fn read_lines(path: &Path) -> Result<Vec<Value>> {
@@ -359,8 +954,23 @@ impl Store {
 
     // ---- read path: lock-free, fd-pinned (RFC-0004-b-endpoints §4–§7) ------------------
 
+    /// RFC-0004-b-endpoints §12.3 freshness: a manifest hit re-verifies the file
+    /// (a vanished file falls through to the rescan), a miss pays one
+    /// targeted strict rescan so externally created sessions are discovered
+    /// rather than answered stale-false. A hit whose open fails answers
+    /// presence from one metadata re-check of the same path — the file
+    /// either exists or it doesn't, and an open-level error (permissions,
+    /// fd exhaustion) is not evidence of absence. Scan/resolve failures
+    /// stay false — the boolean contract has no error channel (§4.2).
     pub async fn exists(&self, session: &str) -> bool {
-        self.find_sync(session).is_some()
+        match self.resolve(session) {
+            Ok(Some(path)) => match File::open(&path) {
+                Ok(_) => true,
+                Err(_) => fs::metadata(&path).is_ok(),
+            },
+            Ok(None) => false,
+            Err(_) => false,
+        }
     }
 
     /// Lock-free full read pinned on one open fd: a concurrent atomic rename
@@ -375,38 +985,12 @@ impl Store {
         Self::parse_lines(&raw)
     }
 
-    /// All session ids found under the root (file stems of *.jsonl),
-    /// excluding `*.tmp.*`/`*.zp*` residue so crash leftovers never surface
-    /// as sessions. Lock-free: directory enumeration is rename-safe.
+    /// RFC-0004-b-endpoints §12.2: the manifest's session ids, sorted — no scan on
+    /// the request path. External creates surface here once any freshness
+    /// rescan or write path has indexed them; the periodic rebuild (a later
+    /// GC task) converges the rest.
     pub async fn list(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_dir() {
-                    stack.push(entry.path());
-                    continue;
-                }
-                if !ft.is_file() {
-                    continue; // symlinks and oddities are not sessions
-                }
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !name.ends_with(".jsonl") || is_temp_name(name) {
-                    continue;
-                }
-                out.push(name[..name.len() - ".jsonl".len()].to_string());
-            }
-        }
+        let mut out: Vec<String> = self.manifest.lock().sessions.keys().cloned().collect();
         out.sort();
         Ok(out)
     }
@@ -426,8 +1010,7 @@ impl Store {
     /// delete/rename); an id with `/`, `..` or empty is refused outright.
     #[doc(hidden)]
     pub fn locate(&self, session: &str) -> Result<Option<File>> {
-        Self::validate_sid(session)?;
-        let Some(path) = self.scan(session).into_iter().next() else {
+        let Some(path) = self.resolve(session)? else {
             return Ok(None);
         };
         match File::open(&path) {
@@ -575,6 +1158,12 @@ impl Store {
             }
         })();
         let _ = fs::remove_file(&tmp);
+        // §12.3: a created file joins the manifest. `create_exclusive` is
+        // only ever called under the write lock (publish_create), so the
+        // index update is serialized with every other write-path mutation.
+        if matches!(result, Ok(true)) {
+            self.manifest_add(session, target);
+        }
         result
     }
 
@@ -602,7 +1191,9 @@ impl Store {
     pub async fn fork(&self, session: &str, up_to: &str) -> Result<ForkOut> {
         Self::validate_sid(session)?;
         let _guard = self.lock.lock();
-        let source = self.require(session)?;
+        let source = self
+            .resolve(session)?
+            .with_context(|| format!("session {session} not found under {}", self.root.display()))?;
         let lines = Self::read_lines(&source)?;
 
         let cut = lines
@@ -641,14 +1232,32 @@ impl Store {
 
         let dest = source.with_file_name(format!("{new_id}.jsonl"));
         Self::write_lines(&dest, &staged)?;
+        self.manifest_add(&new_id, dest);
         Ok(ForkOut { session_id: new_id, pairs, messages })
     }
 
     pub async fn delete(&self, session: &str) -> Result<bool> {
         Self::validate_sid(session)?;
         let _guard = self.lock.lock();
-        match self.find_sync(session) {
-            Some(path) => Ok(std::fs::remove_file(path).is_ok()),
+        match self.resolve(session)? {
+            Some(path) => {
+                // File first, manifest after (§12.4's crash ordering,
+                // applied here to the write path): a crash mid-window leaves
+                // a stale hit that `exists` re-verifies away and the next
+                // rebuild converges. A file already gone externally counts
+                // as deleted — the membership change is what the delta
+                // records either way. A remove_file error for any other
+                // reason leaves both file and index untouched.
+                let gone = match std::fs::remove_file(&path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
+                if gone {
+                    self.manifest_remove(session);
+                }
+                Ok(gone)
+            }
             None => Ok(false),
         }
     }
@@ -662,13 +1271,13 @@ impl Store {
     pub async fn merge(&self, session: &str, incoming: &[Value]) -> Result<MergeOut> {
         Self::validate_sid(session)?;
         let _guard = self.lock.lock();
-        let path = match self.find_sync(session) {
-            Some(path) => path,
+        let (path, is_new) = match self.resolve(session)? {
+            Some(path) => (path, false),
             None => {
                 let dir = self.root.join("projects").join("lab");
                 std::fs::create_dir_all(&dir)
                     .with_context(|| format!("creating {}", dir.display()))?;
-                dir.join(format!("{session}.jsonl"))
+                (dir.join(format!("{session}.jsonl")), true)
             }
         };
         let mut lines = if path.exists() { Self::read_lines(&path)? } else { Vec::new() };
@@ -689,8 +1298,181 @@ impl Store {
             }
         }
         Self::write_lines(&path, &lines)?;
+        // A merge into a fresh path is a membership add; merging into an
+        // existing file rewrites content but changes no membership, so the
+        // version stays put (§12.1's delta tracks presence, not content).
+        if is_new {
+            self.manifest_add(session, path);
+        }
         Ok(MergeOut { added, total: lines.len() })
     }
+}
+
+/// Why an idle measurement cannot be taken: the file is gone (self-heal
+/// material) vs metadata IO failed (counted error).
+enum GcIdleError {
+    Missing,
+    Io,
+}
+
+/// RFC-0004-b-endpoints §12.4 idle verdict for one candidate: strictly greater
+/// than the window deletes, exactly the window keeps. Idle is measured from
+/// the NEWER of the session file's mtime and the sibling `<sid>/`
+/// directory's mtime — claude writes non-transcript artifacts into that
+/// directory while a session is live, so an old file with a fresh directory
+/// is an active session, not garbage. A future mtime counts as fresh
+/// (negative idle never exceeds); an unreadable directory mtime degrades to
+/// the file's evidence rather than failing the measurement.
+fn idle_exceeds(
+    path: &Path,
+    now: std::time::SystemTime,
+    window: std::time::Duration,
+) -> Result<bool, GcIdleError> {
+    let file_mtime = match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mtime) => mtime,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(GcIdleError::Missing),
+        Err(_) => return Err(GcIdleError::Io),
+    };
+    let mut newest = file_mtime;
+    let sid_dir = path.with_file_name(
+        path.file_stem()
+            .map(|s| s.to_os_string())
+            .unwrap_or_default(),
+    );
+    if let Some(dir_mtime) = fs::metadata(&sid_dir)
+        .ok()
+        .filter(|m| m.is_dir())
+        .and_then(|m| m.modified().ok())
+    {
+        if dir_mtime > newest {
+            newest = dir_mtime;
+        }
+    }
+    // duration_since errs on a future mtime — future counts as fresh.
+    match now.duration_since(newest) {
+        Ok(idle) => Ok(idle > window),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Unix seconds now, for delta timestamps and the persisted cache.
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// RFC3339 UTC rendering of a unix-seconds timestamp, second precision
+/// (`2026-12-13T08:00:00Z`). Hand-rolled civil-from-days because the crate
+/// dependency freeze (tech-spec §5) rules out chrono for one formatter.
+fn rfc3339_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days: days since 1970-01-01 → y/m/d.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// Is every version in `(since, current]` retained in the delta log? Only
+/// then may the endpoint answer a delta; anything else is a full snapshot
+/// (RFC-0001-sync-protocol §12.1's no-partial-window rule).
+fn delta_covers(manifest: &Manifest, since: u64) -> bool {
+    match manifest.delta.front() {
+        Some(oldest) => oldest.version <= since + 1,
+        None => false,
+    }
+}
+
+/// Read `<root>/.zonepair/manifest.json` if it exists and parses. A missing
+/// or corrupt cache is not an error — the tree is the truth and the scan
+/// just rebuilt it; only delta continuity is lost (RFC-0004-b-endpoints §12.3).
+fn load_manifest(root: &Path) -> Option<ManifestDisk> {
+    let path = root.join(META_DIR).join("manifest.json");
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Strict whole-tree scan for session files (RFC-0004-b-endpoints §12.2): every
+/// `read_dir` failure — the root or any subdirectory — fails the scan, so a
+/// partial tree can never pose as a complete one. With `target: Some(sid)`
+/// the result is filtered to that one session (the freshness-rescan use);
+/// the walk is identical either way.
+///
+/// Membership rules mirror the pre-index `scan`/`list` pair: only regular
+/// files named `<sid>.jsonl` (symlinks never answer, symlinked directories
+/// are never descended), `*.tmp.*`/`*.zp*` staging residue filtered, the
+/// server-owned `.zonepair` metadata directory skipped entirely, and
+/// duplicate same-sid files resolve to the newest-mtime winner with
+/// lexicographic path order as the tie-break (a hit whose metadata fails
+/// mid-scan, e.g. deleted under us, sorts last).
+fn scan_tree(root: &Path, target: Option<&str>) -> Result<HashMap<String, PathBuf>> {
+    let mut by_sid: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .with_context(|| format!("reading directory {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading an entry of {}", dir.display()))?;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if entry.file_name() == META_DIR {
+                    continue;
+                }
+                stack.push(entry.path());
+                continue;
+            }
+            if !ft.is_file() {
+                continue; // symlinks and oddities are not sessions
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") || is_temp_name(name) {
+                continue;
+            }
+            let sid = &name[..name.len() - ".jsonl".len()];
+            if let Some(target) = target {
+                if sid != target {
+                    continue;
+                }
+            }
+            by_sid.entry(sid.to_string()).or_default().push(entry.path());
+        }
+    }
+    let mut out = HashMap::new();
+    for (sid, mut hits) in by_sid {
+        hits.sort();
+        if hits.len() > 1 {
+            // Newest mtime wins; lexicographic path order is the tie-break
+            // and a hit whose metadata fails (deleted mid-scan) sorts last.
+            let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+            hits.sort_by(|a, b| mtime(b).cmp(&mtime(a)).then_with(|| a.cmp(b)));
+            eprintln!(
+                "store: duplicate {sid}.jsonl hits; using newest-mtime winner {}",
+                hits[0].display()
+            );
+        }
+        out.insert(sid, hits.into_iter().next().expect("non-empty hit list"));
+    }
+    Ok(out)
 }
 
 /// Temp names live in the target's own directory (rename/link stay on one

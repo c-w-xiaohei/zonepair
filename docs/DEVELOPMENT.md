@@ -117,6 +117,36 @@ stub-client doctor
 | `ZONEPAIR_KEEP` | Preserve the harness temporary directory |
 | `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` | Environment consumed by Claude in the real-model suite; the model is optional |
 
+## Manifest and GC knobs
+
+`stub-server` GC knobs (flag > env > default, same rule as the rest of the
+server config):
+
+| Knob | Env | Default |
+| --- | --- | --- |
+| `--gc-enabled BOOL` | `GC_ENABLED` | `true` |
+| `--gc-idle DUR` | `GC_IDLE` | `72h` |
+| `--gc-interval DUR` | `GC_INTERVAL` | `24h` |
+
+Staged deploy: ship B with `GC_ENABLED=false`, deploy the new A, then
+enable GC — the first enabled run deletes everything idle past the window,
+which is the intended default, not a bug. `GC_INTERVAL=0` is a startup
+error (the scheduler cannot tick at zero); `GC_IDLE=0` is valid and means
+"delete anything older than now".
+
+On A's side, `manifest_interval` is 24h: one manifest fetch drives the
+cleanup-only reconcile. The 60s sweep, the per-session probe, and
+`--confirm-delete` are gone — there is nothing left to arm.
+
+A's `.sync/manifest.json` sidecar holds `{version,lastSyncAt}` — the last
+positive manifest version, offered back as `since`. A missing, corrupt,
+or too-old/unknown version falls back to a full snapshot; the sidecar
+never stores B's session set.
+
+Manifest/GC coverage lives in the Rust suites: `cargo test -p
+zonepair-server` and `cargo test -p zonepair-client` inside `nix develop`
+(the build host; there is no local cargo/nix toolchain).
+
 ## Layout
 
 ```
